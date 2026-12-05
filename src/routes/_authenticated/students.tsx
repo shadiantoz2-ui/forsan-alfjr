@@ -427,7 +427,7 @@ function StudentsPage() {
                 <UserPlus className="size-6 text-primary" /> إضافة طالب
               </h2>
               <p className="mt-1 text-sm text-muted-foreground">
-                الاسم والكنية فقط (بدون اسم أب؛ قد يكون الاسم مركباً مثل محمد أمين أو عبد الكريم)
+                اكتب الاسم الثلاثي للطالب (مثال: محمد أحمد العتيبي)
               </p>
               <form onSubmit={submit} className="mt-4 flex flex-col gap-3 sm:flex-row">
                 <Input
@@ -436,7 +436,7 @@ function StudentsPage() {
                     setName(e.target.value);
                     setDupes([]);
                   }}
-                  placeholder="مثال: محمد العتيبي أو محمد أمين الزهوري"
+                  placeholder="مثال: محمد أحمد العتيبي"
                   aria-invalid={!!exactDuplicate}
                   className="h-12 flex-1 rounded-xl bg-background/40 text-base aria-[invalid=true]:border-destructive aria-[invalid=true]:ring-1 aria-[invalid=true]:ring-destructive"
                 />
@@ -500,7 +500,7 @@ function StudentsPage() {
                     onChange={(e) => setBulk(e.target.value)}
                     rows={6}
                     placeholder={
-                      "اكتب كل اسم في سطر (الاسم والكنية فقط)\nمحمد العتيبي\nمحمد أمين الزهوري"
+                      "اكتب الاسم الثلاثي لكل طالب في سطر\nمحمد أحمد العتيبي\nخالد عبد الله الزهوري"
                     }
                     className="rounded-xl bg-background/40 text-base"
                   />
@@ -612,14 +612,27 @@ function StudentsPage() {
                                 try {
                                   await deleteStudent(s.id);
                                   toast.success("تم الحذف");
+                                  if (selectedStudent?.id === s.id) {
+                                    setSelectedStudent(null);
+                                  }
+                                  qc.setQueryData<Student[]>(
+                                    studentsQuery(activeMosqueId).queryKey,
+                                    (prev) =>
+                                      prev ? prev.filter((item) => item.id !== s.id) : prev,
+                                  );
+                                  qc.setQueryData<Student[]>(["shared-students"], (prev) =>
+                                    prev ? prev.filter((item) => item.id !== s.id) : prev,
+                                  );
                                   void qc.invalidateQueries({ queryKey: ["attendance"] });
+                                  void qc.invalidateQueries({ queryKey: ["my-day-recordings"] });
                                   void qc.invalidateQueries({ queryKey: ["public-results"] });
+                                  void qc.invalidateQueries({ queryKey: ["platform-overview"] });
                                   void qc.invalidateQueries({
-                                    queryKey: ["student-attendance", s.id],
+                                    queryKey: ["student-attendance", activeMosqueId ?? "", s.id],
                                   });
                                   await refresh();
-                                } catch {
-                                  toast.error("تعذّر الحذف");
+                                } catch (err) {
+                                  toast.error(err instanceof Error ? err.message : "تعذّر الحذف");
                                 }
                               }}
                             >

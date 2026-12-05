@@ -82,12 +82,19 @@ export function canEditStaffAccount(
 
 export function canDeleteStaffAccount(
   actor: { uid: string; role: StaffRole; isPrimaryAdmin: boolean; mosqueId: string | null },
-  target: { uid: string; role: StaffRole; isPrimaryAdmin: boolean; mosqueId: string | null },
+  target: {
+    uid: string;
+    role: StaffRole;
+    isPrimaryAdmin: boolean;
+    mosqueId: string | null;
+    isBootstrapAdmin?: boolean;
+  },
 ): boolean {
   if (actor.role !== "admin") return false;
-  if (target.isPrimaryAdmin) return false;
+  if (target.isBootstrapAdmin) return false;
   if (target.uid && target.uid === actor.uid) return false;
   if (actor.isPrimaryAdmin) return true;
+  if (target.isPrimaryAdmin) return false;
   if (!actor.mosqueId || target.mosqueId !== actor.mosqueId) return false;
   return target.role === "teacher";
 }

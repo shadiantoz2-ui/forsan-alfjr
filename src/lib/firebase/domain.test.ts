@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   attendanceDocId,
+  canDeleteStaffAccount,
+  canEditStaffAccount,
   canRoleEnterData,
   computePublicLeaderboard,
   emailDocKey,
@@ -133,5 +135,94 @@ describe("Firebase Staff & Attendance Domain", () => {
     expect(formatAttendanceRecorderLabel("  عمران الصغير  ")).toBe("عمران الصغير");
     expect(formatAttendanceRecorderLabel("   ")).toBe("غير معروف");
     expect(formatAttendanceRecorderLabel(null)).toBe("غير معروف");
+  });
+
+  it("allows primary admins to delete other non-bootstrap primary admins while protecting bootstrap and self", () => {
+    const primaryActor = {
+      uid: "primary-2",
+      role: "admin" as const,
+      isPrimaryAdmin: true,
+      mosqueId: null,
+    };
+    const subAdminActor = {
+      uid: "sub-1",
+      role: "admin" as const,
+      isPrimaryAdmin: false,
+      mosqueId: "mosque-a",
+    };
+
+    expect(
+      canDeleteStaffAccount(primaryActor, {
+        uid: "primary-3",
+        role: "admin",
+        isPrimaryAdmin: true,
+        mosqueId: null,
+        isBootstrapAdmin: false,
+      }),
+    ).toBe(true);
+
+    expect(
+      canDeleteStaffAccount(primaryActor, {
+        uid: "primary-1",
+        role: "admin",
+        isPrimaryAdmin: true,
+        mosqueId: null,
+        isBootstrapAdmin: true,
+      }),
+    ).toBe(false);
+
+    expect(
+      canDeleteStaffAccount(primaryActor, {
+        uid: "primary-2",
+        role: "admin",
+        isPrimaryAdmin: true,
+        mosqueId: null,
+        isBootstrapAdmin: false,
+      }),
+    ).toBe(false);
+
+    expect(
+      canDeleteStaffAccount(subAdminActor, {
+        uid: "primary-3",
+        role: "admin",
+        isPrimaryAdmin: true,
+        mosqueId: null,
+        isBootstrapAdmin: false,
+      }),
+    ).toBe(false);
+
+    expect(
+      canDeleteStaffAccount(subAdminActor, {
+        uid: "teacher-a",
+        role: "teacher",
+        isPrimaryAdmin: false,
+        mosqueId: "mosque-a",
+      }),
+    ).toBe(true);
+
+    expect(
+      canDeleteStaffAccount(subAdminActor, {
+        uid: "teacher-b",
+        role: "teacher",
+        isPrimaryAdmin: false,
+        mosqueId: "mosque-b",
+      }),
+    ).toBe(false);
+
+    expect(
+      canEditStaffAccount(primaryActor, {
+        role: "admin",
+        isPrimaryAdmin: true,
+        mosqueId: null,
+      }),
+    ).toBe(true);
+
+    expect(
+      canEditStaffAccount(subAdminActor, {
+        role: "admin",
+        isPrimaryAdmin: true,
+        mosqueId: null,
+      }),
+    ).toBe(false);
   });
 });

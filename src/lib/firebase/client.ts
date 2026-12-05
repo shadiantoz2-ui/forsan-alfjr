@@ -7,35 +7,46 @@ import {
   initializeFirestore,
   persistentLocalCache,
   persistentMultipleTabManager,
+  type Firestore,
 } from "firebase/firestore";
 import firebaseConfig from "../../../firebase-applet-config.json";
 
 const app = getApps().length > 0 ? getApps()[0]! : initializeApp(firebaseConfig);
 
+let dbInstance: Firestore;
 try {
-  initializeFirestore(
+  dbInstance = initializeFirestore(
     app,
-    {
-      experimentalAutoDetectLongPolling: true,
-      ...(typeof window !== "undefined"
-        ? { localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }) }
-        : {}),
-    },
+    typeof window !== "undefined"
+      ? {
+          experimentalForceLongPolling: true,
+          localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }),
+        }
+      : {},
     firebaseConfig.firestoreDatabaseId,
   );
 } catch {
-  /* Firestore instance already initialized */
+  dbInstance = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 }
 
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+export const db = dbInstance;
 export const auth = getAuth(app);
 
 async function testConnection() {
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return;
   try {
     await getDocFromServer(doc(db, "test", "connection"));
   } catch (error) {
     if (error instanceof Error && error.message.includes("the client is offline")) {
-      console.error("Please check your Firebase configuration.");
+      await new Promise((resolve) => setTimeout(resolve, 2_000));
+      if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+      try {
+        await getDocFromServer(doc(db, "test", "connection"));
+      } catch (retryError) {
+        if (retryError instanceof Error && retryError.message.includes("the client is offline")) {
+          console.error("Please check your Firebase configuration.");
+        }
+      }
     }
   }
 }
@@ -94,4 +105,29 @@ export function handleFirestoreError(
   };
   console.error("Firestore Error: ", JSON.stringify(errInfo));
   throw new Error(JSON.stringify(errInfo));
+}
+
+export function formatFirestoreErrorMessage(err: unknown, fallback: string): string {
+  const raw = err instanceof Error ? err.message : String(err ?? "");
+  if (!raw) return fallback;
+  if (raw.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(raw) as Partial<FirestoreErrorInfo>;
+      if (
+        typeof parsed.error === "string" &&
+        parsed.error.toLowerCase().includes("missing or insufficient permissions")
+      ) {
+        return "ليست لديك صلاحية لتنفيذ هذه العملية، أو يجب نشر قواعد Firestore المحدثة في المشروع أولاً";
+      }
+      if (typeof parsed.error === "string" && parsed.error.trim()) {
+        return parsed.error;
+      }
+    } catch {
+      /* ignore invalid JSON */
+    }
+  }
+  if (raw.toLowerCase().includes("missing or insufficient permissions")) {
+    return "ليست لديك صلاحية لتنفيذ هذه العملية، أو يجب نشر قواعد Firestore المحدثة في المشروع أولاً";
+  }
+  return raw;
 }

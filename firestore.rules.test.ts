@@ -61,12 +61,19 @@ test("blocks privilege escalation and ghost fields across all multi-mosque entit
   assert.ok(rules.includes("affectedKeys().hasOnly("));
 });
 
-test("protects primary admin and current admin from self-deletion or demotion", () => {
+test("protects bootstrap admin and current admin from self-deletion or demotion while allowing primary admin management", () => {
   assert.ok(rules.includes("isPrimaryBootstrapAdmin("));
+  assert.ok(rules.includes("!isPrimaryBootstrapAdmin(existing().uid)"));
+  assert.ok(rules.includes("!isPrimaryBootstrapAdmin(userId)"));
   assert.ok(rules.includes("isPrimaryAdmin()"));
   assert.ok(rules.includes("existing().uid != request.auth.uid"));
   assert.ok(rules.includes("userId != request.auth.uid"));
   assert.ok(rules.includes("existing().isPrimaryAdmin == false"));
+  assert.ok(
+    rules.includes(
+      "isPrimaryAdmin()\n            && incoming().isPrimaryAdmin == true\n            && incoming().role == 'admin'\n            && incoming().mosqueId == null",
+    ),
+  );
 });
 
 test("enforces login_aliases atomicity, blocks alias listing, and restricts sub-admins to teacher edits/deletes", () => {
@@ -118,6 +125,7 @@ test("enforces login_aliases atomicity, blocks alias listing, and restricts sub-
 
   const chatBlock =
     rules.match(/match \/assistant_chats\/\{chatKey\} \{[\s\S]*?\n {4}\}/)?.[0] ?? "";
+  assert.ok(chatBlock.includes("allow get:"));
   assert.ok(chatBlock.includes("allow delete:"));
   assert.ok(chatBlock.includes("isPrimaryAdmin()"));
 });
@@ -267,12 +275,27 @@ test("pure domain helpers enforce Firestore ID safety, mosque validation, and st
     mosqueId: "mosque_b",
   };
 
-  // Primary admin can edit teachers and sub-admins (and self name), delete teachers and sub-admins (not primary/self)
+  const otherPrimaryAdmin = {
+    uid: "u_primary_2",
+    role: "admin" as const,
+    isPrimaryAdmin: true,
+    mosqueId: null,
+    isBootstrapAdmin: false,
+  };
+  const bootstrapPrimaryAdmin = {
+    ...primaryAdmin,
+    isBootstrapAdmin: true,
+  };
+
+  // Primary admin can edit teachers, sub-admins, and other primary admins; delete teachers, sub-admins, and non-bootstrap primary admins
   assert.equal(canEditStaffAccount(primaryAdmin, teacherA), true);
   assert.equal(canEditStaffAccount(primaryAdmin, subAdminA), true);
   assert.equal(canEditStaffAccount(primaryAdmin, primaryAdmin), true);
+  assert.equal(canEditStaffAccount(primaryAdmin, otherPrimaryAdmin), true);
   assert.equal(canDeleteStaffAccount(primaryAdmin, teacherA), true);
   assert.equal(canDeleteStaffAccount(primaryAdmin, subAdminA), true);
+  assert.equal(canDeleteStaffAccount(primaryAdmin, otherPrimaryAdmin), true);
+  assert.equal(canDeleteStaffAccount(primaryAdmin, bootstrapPrimaryAdmin), false);
   assert.equal(canDeleteStaffAccount(primaryAdmin, primaryAdmin), false);
 
   // Sub-admin can edit/delete teachers in same mosque ONLY (cannot edit/delete sub-admins, primary, or other mosques)
@@ -286,6 +309,7 @@ test("pure domain helpers enforce Firestore ID safety, mosque validation, and st
   assert.equal(canDeleteStaffAccount(subAdminA, otherSubAdminA), false);
   assert.equal(canDeleteStaffAccount(subAdminA, subAdminA), false);
   assert.equal(canDeleteStaffAccount(subAdminA, primaryAdmin), false);
+  assert.equal(canDeleteStaffAccount(subAdminA, otherPrimaryAdmin), false);
   assert.equal(canDeleteStaffAccount(subAdminA, teacherB), false);
 
   assert.equal(

@@ -429,6 +429,17 @@ service cloud.firestore {
             && incoming().authEmail == callerEmail()
           )
           || (
+            isPrimaryAdmin()
+            && incoming().isPrimaryAdmin == true
+            && incoming().mosqueId == null
+            && existsAfter(/databases/$(database)/documents/staff_profiles/$(incoming().uid))
+            && getAfter(/databases/$(database)/documents/staff_profiles/$(incoming().uid)).data.mosqueId == null
+            && getAfter(/databases/$(database)/documents/staff_profiles/$(incoming().uid)).data.username == incoming().username
+            && getAfter(/databases/$(database)/documents/staff_profiles/$(incoming().uid)).data.email == incoming().authEmail
+            && getAfter(/databases/$(database)/documents/staff_profiles/$(incoming().uid)).data.role == 'admin'
+            && getAfter(/databases/$(database)/documents/staff_profiles/$(incoming().uid)).data.isPrimaryAdmin == true
+          )
+          || (
             incoming().isPrimaryAdmin == false
             && incoming().mosqueId is string
             && mosqueExists(incoming().mosqueId)
@@ -452,37 +463,52 @@ service cloud.firestore {
       allow update: if isValidId(aliasId)
         && isSignedInUser()
         && isValidLoginAlias(incoming(), aliasId)
-        && existing().isPrimaryAdmin == false
-        && incoming().isPrimaryAdmin == false
-        && incoming().mosqueId is string
-        && incoming().mosqueId == existing().mosqueId
-        && mosqueExists(incoming().mosqueId)
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['username', 'authEmail', 'uid', 'updatedAt', 'updatedByUid'])
         && existsAfter(/databases/$(database)/documents/staff_profiles/$(incoming().uid))
-        && getAfter(/databases/$(database)/documents/staff_profiles/$(incoming().uid)).data.mosqueId == incoming().mosqueId
         && getAfter(/databases/$(database)/documents/staff_profiles/$(incoming().uid)).data.username == incoming().username
         && getAfter(/databases/$(database)/documents/staff_profiles/$(incoming().uid)).data.email == incoming().authEmail
-        && getAfter(/databases/$(database)/documents/staff_profiles/$(incoming().uid)).data.isPrimaryAdmin == false
         && (
-          isPrimaryAdmin()
+          (
+            isPrimaryAdmin()
+            && !isPrimaryBootstrapAdmin(existing().uid)
+            && existing().isPrimaryAdmin == true
+            && incoming().isPrimaryAdmin == true
+            && incoming().mosqueId == null
+            && getAfter(/databases/$(database)/documents/staff_profiles/$(incoming().uid)).data.mosqueId == null
+            && getAfter(/databases/$(database)/documents/staff_profiles/$(incoming().uid)).data.role == 'admin'
+            && getAfter(/databases/$(database)/documents/staff_profiles/$(incoming().uid)).data.isPrimaryAdmin == true
+          )
           || (
-            isMosqueAdmin(existing().mosqueId)
+            existing().isPrimaryAdmin == false
+            && incoming().isPrimaryAdmin == false
+            && incoming().mosqueId is string
+            && incoming().mosqueId == existing().mosqueId
+            && mosqueExists(incoming().mosqueId)
+            && getAfter(/databases/$(database)/documents/staff_profiles/$(incoming().uid)).data.mosqueId == incoming().mosqueId
+            && getAfter(/databases/$(database)/documents/staff_profiles/$(incoming().uid)).data.isPrimaryAdmin == false
             && (
-              !exists(/databases/$(database)/documents/staff_profiles/$(existing().uid))
-              || get(/databases/$(database)/documents/staff_profiles/$(existing().uid)).data.role == 'teacher'
+              isPrimaryAdmin()
+              || (
+                isMosqueAdmin(existing().mosqueId)
+                && (
+                  !exists(/databases/$(database)/documents/staff_profiles/$(existing().uid))
+                  || get(/databases/$(database)/documents/staff_profiles/$(existing().uid)).data.role == 'teacher'
+                )
+                && getAfter(/databases/$(database)/documents/staff_profiles/$(incoming().uid)).data.role == 'teacher'
+              )
             )
-            && getAfter(/databases/$(database)/documents/staff_profiles/$(incoming().uid)).data.role == 'teacher'
           )
         );
       allow delete: if isValidId(aliasId)
         && isSignedInUser()
-        && existing().isPrimaryAdmin == false
         && existing().uid != request.auth.uid
+        && !isPrimaryBootstrapAdmin(existing().uid)
         && (
           isPrimaryAdmin()
           || (
-            existing().mosqueId is string
+            existing().isPrimaryAdmin == false
+            && existing().mosqueId is string
             && isMosqueAdmin(existing().mosqueId)
             && (
               !exists(/databases/$(database)/documents/staff_profiles/$(existing().uid))
@@ -635,6 +661,12 @@ service cloud.firestore {
         && (
           (
             isPrimaryAdmin()
+            && incoming().isPrimaryAdmin == true
+            && incoming().role == 'admin'
+            && incoming().mosqueId == null
+          )
+          || (
+            isPrimaryAdmin()
             && incoming().isPrimaryAdmin == false
             && incoming().mosqueId is string
             && mosqueExists(incoming().mosqueId)
@@ -670,7 +702,11 @@ service cloud.firestore {
           (
             isPrimaryAdmin()
             && (!isPrimaryBootstrapAdmin(existing().uid) || (incoming().role == 'admin' && incoming().username == existing().username))
-            && (existing().isPrimaryAdmin == false || (existing().uid == request.auth.uid && incoming().role == 'admin' && incoming().username == existing().username))
+            && (
+              existing().isPrimaryAdmin == false
+              || (existing().uid == request.auth.uid && incoming().role == 'admin' && incoming().username == existing().username)
+              || (!isPrimaryBootstrapAdmin(existing().uid) && existing().uid != request.auth.uid && incoming().role == 'admin')
+            )
           )
           || (
             existing().isPrimaryAdmin == false
@@ -683,11 +719,10 @@ service cloud.firestore {
       allow delete: if isValidId(accountId)
         && isSignedInUser()
         && existing().uid != request.auth.uid
-        && existing().isPrimaryAdmin == false
         && !isPrimaryBootstrapAdmin(existing().uid)
         && (
           isPrimaryAdmin()
-          || (existing().role == 'teacher' && existing().mosqueId is string && isMosqueAdmin(existing().mosqueId))
+          || (existing().isPrimaryAdmin == false && existing().role == 'teacher' && existing().mosqueId is string && isMosqueAdmin(existing().mosqueId))
         );
     }
 
@@ -713,6 +748,12 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           (
+            isPrimaryAdmin()
+            && incoming().isPrimaryAdmin == true
+            && incoming().role == 'admin'
+            && incoming().mosqueId == null
+          )
+          || (
             isPrimaryAdmin()
             && incoming().isPrimaryAdmin == false
             && incoming().mosqueId is string
@@ -747,7 +788,11 @@ service cloud.firestore {
         && (
           (
             isPrimaryAdmin()
-            && (existing().isPrimaryAdmin == false || (userId == request.auth.uid && incoming().role == 'admin' && incoming().username == existing().username))
+            && (
+              existing().isPrimaryAdmin == false
+              || (userId == request.auth.uid && incoming().role == 'admin' && incoming().username == existing().username)
+              || (!isPrimaryBootstrapAdmin(userId) && userId != request.auth.uid && incoming().role == 'admin')
+            )
           )
           || (
             existing().isPrimaryAdmin == false
@@ -760,11 +805,10 @@ service cloud.firestore {
       allow delete: if isValidId(userId)
         && isSignedInUser()
         && userId != request.auth.uid
-        && existing().isPrimaryAdmin == false
         && !isPrimaryBootstrapAdmin(userId)
         && (
           isPrimaryAdmin()
-          || (existing().role == 'teacher' && existing().mosqueId is string && isMosqueAdmin(existing().mosqueId))
+          || (existing().isPrimaryAdmin == false && existing().role == 'teacher' && existing().mosqueId is string && isMosqueAdmin(existing().mosqueId))
         );
     }
 
@@ -773,7 +817,8 @@ service cloud.firestore {
       allow get: if isValidId(chatKey)
         && isSignedInUser()
         && (
-          (resource == null && chatKey.matches('^' + request.auth.uid + '_[a-zA-Z0-9_\\-]+$'))
+          isPrimaryAdmin()
+          || (resource == null && chatKey.matches('^' + request.auth.uid + '_[a-zA-Z0-9_\\-]+$'))
           || (resource != null && existing().user_id == request.auth.uid && isMosqueAdmin(existing().mosque_id))
         );
       allow list: if false;

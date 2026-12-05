@@ -296,23 +296,22 @@ export async function registerInitialAdmin(input: {
 
 async function resolveAuthEmailForLogin(rawLogin: string): Promise<string> {
   const cleanLogin = normalizeEmail(rawLogin);
-  if (!cleanLogin || cleanLogin.includes("@")) {
+  if (!cleanLogin) {
     return loginToEmail(cleanLogin);
   }
   const aliasKey = usernameDocKey(cleanLogin);
-  if (!aliasKey) {
-    return loginToEmail(cleanLogin);
-  }
-  try {
-    const aliasSnap = await getDoc(doc(db, "login_aliases", aliasKey));
-    if (aliasSnap.exists()) {
-      const authEmail = aliasSnap.data()["authEmail"];
-      if (typeof authEmail === "string" && authEmail.includes("@")) {
-        return normalizeEmail(authEmail);
+  if (aliasKey) {
+    try {
+      const aliasSnap = await getDoc(doc(db, "login_aliases", aliasKey));
+      if (aliasSnap.exists()) {
+        const authEmail = aliasSnap.data()["authEmail"];
+        if (typeof authEmail === "string" && authEmail.includes("@")) {
+          return normalizeEmail(authEmail);
+        }
       }
+    } catch {
+      /* fallback to deterministic email */
     }
-  } catch {
-    /* fallback to deterministic email */
   }
   return loginToEmail(cleanLogin);
 }

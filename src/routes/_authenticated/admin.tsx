@@ -54,6 +54,7 @@ import {
   updateStaffAccountApi,
 } from "@/lib/data";
 import { STAFF_LIMITS, validateStaffAccountInput } from "@/lib/firebase/domain";
+import { formatFirestoreErrorMessage } from "@/lib/firebase/client";
 import { useActiveMosqueId } from "@/lib/mosque-context";
 import type { StaffAccountView, StaffRole } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -109,12 +110,14 @@ function AdminPage() {
     [staffQuery.data],
   );
 
+  type CreateAccountType = "teacher" | "admin" | "primary_admin";
+
   // Create form state
   const [name, setName] = useState("");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
-  const [accountRole, setAccountRole] = useState<StaffRole>("teacher");
+  const [accountType, setAccountType] = useState<CreateAccountType>("teacher");
   const [busy, setBusy] = useState(false);
 
   const [toggling, setToggling] = useState(false);
@@ -195,11 +198,15 @@ function AdminPage() {
       return;
     }
 
+    const isCreatingPrimaryAdmin = isPrimaryAdmin && accountType === "primary_admin";
+    const targetRole: StaffRole =
+      isCreatingPrimaryAdmin || accountType === "admin" ? "admin" : "teacher";
+
     const check = validateStaffAccountInput({
       name,
       username: cleanUsername,
       password,
-      role: accountRole,
+      role: targetRole,
       requirePassword: true,
     });
     if (!check.ok) {
@@ -213,20 +220,26 @@ function AdminPage() {
         name,
         username: cleanUsername,
         password,
-        role: accountRole,
+        role: targetRole,
+        ...(isCreatingPrimaryAdmin ? { isPrimaryAdmin: true } : {}),
       });
       toast.success(
-        accountRole === "admin" ? "تم إنشاء حساب المدير بنجاح" : "تم إنشاء حساب المعلم بنجاح",
+        isCreatingPrimaryAdmin
+          ? "تم إنشاء حساب المدير الأساسي بنجاح"
+          : targetRole === "admin"
+            ? "تم إنشاء حساب المدير بنجاح"
+            : "تم إنشاء حساب المعلم بنجاح",
       );
       setName("");
       setUsername("");
       setPassword("");
       await Promise.all([
         qc.invalidateQueries({ queryKey: ["staff-accounts"] }),
+        qc.invalidateQueries({ queryKey: ["primary-admins"] }),
         qc.invalidateQueries({ queryKey: ["platform-overview"] }),
       ]);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "تعذّر إنشاء الحساب");
+      toast.error(formatFirestoreErrorMessage(err, "تعذّر إنشاء الحساب"));
     } finally {
       setBusy(false);
     }
@@ -259,7 +272,8 @@ function AdminPage() {
 
   const canEditCredentials =
     Boolean(editingAccount) &&
-    !editingAccount?.isPrimaryAdmin &&
+    !editingAccount?.isBootstrapAdmin &&
+    !(editingAccount?.isPrimaryAdmin && isCurrentUserAccount(editingAccount)) &&
     (isPrimaryAdmin || editingAccount?.role === "teacher");
 
   const canChangeEditingRole =
@@ -320,13 +334,14 @@ function AdminPage() {
       }
       await Promise.all([
         qc.invalidateQueries({ queryKey: ["staff-accounts"] }),
+        qc.invalidateQueries({ queryKey: ["primary-admins"] }),
         qc.invalidateQueries({ queryKey: ["platform-overview"] }),
         qc.invalidateQueries({ queryKey: ["teacher-day-recordings"] }),
       ]);
       toast.success("تم تحديث بيانات الحساب");
       setEditingAccount(null);
     } catch (err) {
-      setEditError(err instanceof Error ? err.message : "تعذّر تعديل بيانات الحساب");
+      setEditError(formatFirestoreErrorMessage(err, "تعذّر تعديل بيانات الحساب"));
     } finally {
       setSavingEdit(false);
     }
@@ -347,7 +362,7 @@ function AdminPage() {
         qc.invalidateQueries({ queryKey: ["platform-overview"] }),
       ]);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "تعذّر تعديل الصلاحية");
+      toast.error(formatFirestoreErrorMessage(err, "تعذّر تعديل الصلاحية"));
     } finally {
       setUpdatingId(null);
     }
@@ -361,10 +376,11 @@ function AdminPage() {
       setConfirmDeleteAccount(null);
       await Promise.all([
         qc.invalidateQueries({ queryKey: ["staff-accounts"] }),
+        qc.invalidateQueries({ queryKey: ["primary-admins"] }),
         qc.invalidateQueries({ queryKey: ["platform-overview"] }),
       ]);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "تعذّر حذف الحساب");
+      toast.error(formatFirestoreErrorMessage(err, "تعذّر حذف الحساب"));
     } finally {
       setUpdatingId(null);
     }
@@ -583,13 +599,18 @@ function AdminPage() {
             <p className="mt-1 text-xs text-muted-foreground">
               أنشئ حساب معلم أو مدير جديداً باسم المستخدم وكلمة المرور
             </p>
-            <div className="mt-4 grid grid-cols-2 gap-2 rounded-2xl bg-background/40 p-1">
+            <div
+              className={cn(
+                "mt-4 grid gap-2 rounded-2xl bg-background/40 p-1",
+                isPrimaryAdmin ? "grid-cols-3" : "grid-cols-2",
+              )}
+            >
               <button
                 type="button"
-                onClick={() => setAccountRole("teacher")}
+                onClick={() => setAccountType("teacher")}
                 className={cn(
                   "cursor-pointer rounded-xl py-2 text-sm font-medium transition-colors",
-                  accountRole === "teacher"
+                  accountType === "teacher"
                     ? "bg-gradient-gold text-primary-foreground shadow-gold"
                     : "text-muted-foreground hover:text-foreground",
                 )}
@@ -598,27 +619,50 @@ function AdminPage() {
               </button>
               <button
                 type="button"
-                onClick={() => setAccountRole("admin")}
+                onClick={() => setAccountType("admin")}
                 className={cn(
                   "cursor-pointer rounded-xl py-2 text-sm font-medium transition-colors",
-                  accountRole === "admin"
+                  accountType === "admin"
                     ? "bg-gradient-gold text-primary-foreground shadow-gold"
                     : "text-muted-foreground hover:text-foreground",
                 )}
               >
-                مدير
+                {isPrimaryAdmin ? "مدير فرعي" : "مدير"}
               </button>
+              {isPrimaryAdmin && (
+                <button
+                  type="button"
+                  onClick={() => setAccountType("primary_admin")}
+                  className={cn(
+                    "cursor-pointer rounded-xl py-2 text-sm font-medium transition-colors",
+                    accountType === "primary_admin"
+                      ? "bg-gradient-gold text-primary-foreground shadow-gold"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  مدير أساسي
+                </button>
+              )}
             </div>
+            {isPrimaryAdmin && accountType === "primary_admin" && (
+              <p className="mt-2.5 rounded-xl border border-primary/25 bg-primary/10 px-3 py-2 text-xs text-foreground">
+                يملك المدير الأساسي كامل الصلاحيات على جميع المساجد وبدون الارتباط بمسجد واحد.
+              </p>
+            )}
             <form onSubmit={submit} className="mt-4 grid gap-3">
               <div className="grid gap-1.5">
                 <Label htmlFor="staff-name" className="text-muted-foreground">
-                  {accountRole === "admin" ? "اسم المدير (للترحيب)" : "اسم المعلم (للترحيب)"}
+                  {accountType === "primary_admin"
+                    ? "اسم المدير الأساسي (للترحيب)"
+                    : accountType === "admin"
+                      ? "اسم المدير (للترحيب)"
+                      : "اسم المعلم (للترحيب)"}
                 </Label>
                 <Input
                   id="staff-name"
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  placeholder={accountRole === "admin" ? "مثال: محمد أحمد" : "مثال: خالد العتيبي"}
+                  placeholder={accountType === "teacher" ? "مثال: خالد العتيبي" : "مثال: محمد أحمد"}
                   className="h-12 rounded-xl bg-background/40"
                   required
                 />
@@ -631,7 +675,13 @@ function AdminPage() {
                   id="staff-username"
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
-                  placeholder={accountRole === "admin" ? "admin2" : "khaled"}
+                  placeholder={
+                    accountType === "primary_admin"
+                      ? "superadmin2"
+                      : accountType === "admin"
+                        ? "admin2"
+                        : "khaled"
+                  }
                   dir="ltr"
                   autoComplete="off"
                   className="h-12 rounded-xl bg-background/40"
@@ -673,7 +723,11 @@ function AdminPage() {
                 ) : (
                   <UserPlus className="size-5" />
                 )}
-                {accountRole === "admin" ? "إنشاء حساب مدير" : "إنشاء حساب معلم"}
+                {accountType === "primary_admin"
+                  ? "إنشاء حساب مدير أساسي"
+                  : accountType === "admin"
+                    ? "إنشاء حساب مدير"
+                    : "إنشاء حساب معلم"}
               </Button>
             </form>
           </section>
@@ -790,7 +844,7 @@ function AdminPage() {
             </div>
             <p className="mt-1 text-xs text-muted-foreground">
               {isPrimaryAdmin
-                ? "يمكن للمدير الأساسي تعديل الاسم واسم المستخدم وكلمة المرور للمدراء الفرعيين أو حذفهم"
+                ? "يمكن للمدير الأساسي تعديل حسابات المدراء الفرعيين والمدراء الأساسيين المضافين أو حذفهم"
                 : "قائمة مديري المسجد؛ تعديل حسابات المدراء الفرعيين متاح للمدير الأساسي فقط"}
             </p>
             {staffQuery.isLoading ? (
@@ -801,6 +855,10 @@ function AdminPage() {
               <ul className="mt-4 divide-y divide-border">
                 {admins.map((a) => {
                   const isSelf = isCurrentUserAccount(a);
+                  const canEditAccount = isPrimaryAdmin && (!a.isBootstrapAdmin || isSelf);
+                  const canDeleteAccount = isPrimaryAdmin && !a.isBootstrapAdmin && !isSelf;
+                  const canToggleRole =
+                    isPrimaryAdmin && !a.isBootstrapAdmin && !a.isPrimaryAdmin && !isSelf;
                   return (
                     <li key={a.id} className="flex flex-wrap items-center gap-1.5 py-3">
                       <button
@@ -825,7 +883,12 @@ function AdminPage() {
                                 مدير فرعي
                               </span>
                             )}
-                            {isSelf && !a.isPrimaryAdmin && (
+                            {a.isBootstrapAdmin && (
+                              <span className="rounded-md bg-primary/10 px-2 py-0.5 text-[11px] font-medium text-primary">
+                                الحساب الرئيسي
+                              </span>
+                            )}
+                            {isSelf && (
                               <span className="rounded-md bg-secondary px-2 py-0.5 text-[11px] font-medium text-foreground">
                                 أنت
                               </span>
@@ -840,7 +903,7 @@ function AdminPage() {
                           عرض السجل
                         </span>
                       </button>
-                      {((isPrimaryAdmin && !a.isPrimaryAdmin) || (a.isPrimaryAdmin && isSelf)) && (
+                      {canEditAccount && (
                         <Button
                           variant="ghost"
                           size="icon"
@@ -853,30 +916,30 @@ function AdminPage() {
                           <Pencil className="size-4" />
                         </Button>
                       )}
-                      {isPrimaryAdmin && !a.isPrimaryAdmin && !isSelf && (
-                        <>
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            disabled={updatingId === a.id}
-                            aria-label={`تحويل ${a.name} إلى معلم`}
-                            title="تحويل إلى معلم"
-                            className="text-muted-foreground hover:text-primary"
-                            onClick={() => void toggleAccountRole(a)}
-                          >
-                            <ArrowLeftRight className="size-4" />
-                          </Button>
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            disabled={updatingId === a.id}
-                            aria-label={`حذف ${a.name}`}
-                            className="text-muted-foreground hover:text-destructive"
-                            onClick={() => setConfirmDeleteAccount(a)}
-                          >
-                            <Trash2 className="size-4" />
-                          </Button>
-                        </>
+                      {canToggleRole && (
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          disabled={updatingId === a.id}
+                          aria-label={`تحويل ${a.name} إلى معلم`}
+                          title="تحويل إلى معلم"
+                          className="text-muted-foreground hover:text-primary"
+                          onClick={() => void toggleAccountRole(a)}
+                        >
+                          <ArrowLeftRight className="size-4" />
+                        </Button>
+                      )}
+                      {canDeleteAccount && (
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          disabled={updatingId === a.id}
+                          aria-label={`حذف ${a.name}`}
+                          className="text-muted-foreground hover:text-destructive"
+                          onClick={() => setConfirmDeleteAccount(a)}
+                        >
+                          <Trash2 className="size-4" />
+                        </Button>
                       )}
                     </li>
                   );

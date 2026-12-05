@@ -106,11 +106,11 @@
         },
         "isPrimaryAdmin": {
           "type": "boolean",
-          "description": "True only for the platform-wide primary administrator"
+          "description": "True for platform-wide primary administrators"
         },
         "mosqueId": {
           "type": ["string", "null"],
-          "description": "Assigned mosque ID for mosque admins/teachers, or null for primary admin"
+          "description": "Assigned mosque ID for mosque admins/teachers, or null for primary administrators"
         },
         "uid": {
           "type": "string",
@@ -191,11 +191,11 @@
         },
         "isPrimaryAdmin": {
           "type": "boolean",
-          "description": "True only for the platform primary admin"
+          "description": "True for platform-wide primary administrators"
         },
         "mosqueId": {
           "type": ["string", "null"],
-          "description": "Assigned mosque ID or null for primary admin"
+          "description": "Assigned mosque ID or null for primary administrators"
         },
         "createdAt": {
           "type": "string",
@@ -543,11 +543,11 @@
         },
         "mosqueId": {
           "type": ["string", "null"],
-          "description": "Assigned mosque ID or null for primary admin"
+          "description": "Assigned mosque ID or null for primary administrators"
         },
         "isPrimaryAdmin": {
           "type": "boolean",
-          "description": "True only for the platform primary administrator"
+          "description": "True for platform-wide primary administrators"
         },
         "updatedAt": {
           "type": "string",

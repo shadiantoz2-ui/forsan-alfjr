@@ -33,6 +33,7 @@ import {
   getPublicMosqueFirestore,
   importAttendanceExcelFirestore,
   listMyDayRecordingsFirestore,
+  listPrimaryAdminsFirestore,
   listPublicMosquesFirestore,
   listStaffAccountsFirestore,
   listTeacherDayRecordingsFirestore,
@@ -200,6 +201,13 @@ export async function exportMultiMosqueAttendanceApi(
   return exportMultiMosqueAttendanceFirestore(mosqueIds, startDate, endDate);
 }
 
+export const primaryAdminsQuery = () =>
+  queryOptions({
+    queryKey: ["primary-admins"],
+    queryFn: (): Promise<StaffAccountView[]> => listPrimaryAdminsFirestore(),
+    staleTime: 60_000,
+  });
+
 export const staffAccountsQuery = (mosqueIdOverride?: string | null) => {
   const mosqueId = resolveClientMosqueId(mosqueIdOverride);
   return queryOptions({
@@ -244,16 +252,18 @@ export async function createStaffAccountApi(input: {
   username?: string;
   password?: string;
   role: StaffRole;
+  isPrimaryAdmin?: boolean;
   email?: string | null;
-  mosqueId?: string;
+  mosqueId?: string | null;
 }): Promise<StaffAccountView> {
-  const mosqueId = requireClientMosqueId(input.mosqueId);
+  const mosqueId = input.isPrimaryAdmin ? null : requireClientMosqueId(input.mosqueId);
   return createStaffAccountFirestore({
     mosqueId,
     name: input.name,
     ...(input.username !== undefined ? { username: input.username } : {}),
     ...(input.password !== undefined ? { password: input.password } : {}),
-    role: input.role,
+    role: input.isPrimaryAdmin ? "admin" : input.role,
+    ...(input.isPrimaryAdmin !== undefined ? { isPrimaryAdmin: input.isPrimaryAdmin } : {}),
     ...(input.email !== undefined ? { email: input.email } : {}),
   });
 }

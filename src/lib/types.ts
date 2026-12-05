@@ -89,6 +89,7 @@ export type StaffAccountView = {
   firebaseLinked?: boolean;
   role: StaffRole;
   isPrimaryAdmin: boolean;
+  isBootstrapAdmin?: boolean;
   mosqueId: string | null;
   mosqueName?: string | null;
   createdAt: string;

@@ -493,26 +493,46 @@ export async function deleteMosqueFirestore(mosqueId: string): Promise<void> {
 
   const path = `mosques/${mosqueId}`;
   try {
-    const [globalAttSnap, attSnap, studentsSnap, staffSnap] = await Promise.all([
-      getDocs(
-        query(collection(db, "global_attendance"), where("home_mosque_id", "==", mosqueId)),
-      ).catch((err) => {
-        if (isPermissionDeniedError(err)) return null;
-        throw err;
-      }),
-      getDocs(collection(db, "mosques", mosqueId, "attendance")),
-      getDocs(collection(db, "mosques", mosqueId, "students")),
-      getDocs(query(collection(db, "staff_accounts"), where("mosqueId", "==", mosqueId))),
-    ]);
+    const [globalHomeAttSnap, globalRecAttSnap, attSnap, studentsSnap, staffSnap, primarySnap] =
+      await Promise.all([
+        getDocs(
+          query(collection(db, "global_attendance"), where("home_mosque_id", "==", mosqueId)),
+        ).catch((err) => {
+          if (isPermissionDeniedError(err)) return null;
+          throw err;
+        }),
+        getDocs(
+          query(collection(db, "global_attendance"), where("recorded_mosque_id", "==", mosqueId)),
+        ).catch((err) => {
+          if (isPermissionDeniedError(err)) return null;
+          throw err;
+        }),
+        getDocs(collection(db, "mosques", mosqueId, "attendance")),
+        getDocs(collection(db, "mosques", mosqueId, "students")),
+        getDocs(query(collection(db, "staff_accounts"), where("mosqueId", "==", mosqueId))),
+        getDocs(query(collection(db, "staff_accounts"), where("isPrimaryAdmin", "==", true))),
+      ]);
 
-    if (globalAttSnap) {
-      for (let i = 0; i < globalAttSnap.docs.length; i += DELETE_BATCH_LIMIT) {
-        const batch = writeBatch(db);
-        for (const d of globalAttSnap.docs.slice(i, i + DELETE_BATCH_LIMIT)) {
-          batch.delete(d.ref);
-        }
-        await runWithRetry(() => batch.commit());
+    const globalAttByPath = new Map<
+      string,
+      typeof globalHomeAttSnap extends null
+        ? never
+        : NonNullable<typeof globalHomeAttSnap>["docs"][number]
+    >();
+    for (const snap of [globalHomeAttSnap, globalRecAttSnap]) {
+      if (!snap) continue;
+      for (const d of snap.docs) {
+        globalAttByPath.set(d.ref.path, d);
       }
+    }
+    const globalAttDocs = Array.from(globalAttByPath.values());
+
+    for (let i = 0; i < globalAttDocs.length; i += DELETE_BATCH_LIMIT) {
+      const batch = writeBatch(db);
+      for (const d of globalAttDocs.slice(i, i + DELETE_BATCH_LIMIT)) {
+        batch.delete(d.ref);
+      }
+      await runWithRetry(() => batch.commit());
     }
 
     for (let i = 0; i < attSnap.docs.length; i += DELETE_BATCH_LIMIT) {
@@ -537,13 +557,18 @@ export async function deleteMosqueFirestore(mosqueId: string): Promise<void> {
       const uid = typeof d["uid"] === "string" ? d["uid"] : "";
       const email = String(d["email"] ?? "");
       const username = String(d["username"] ?? "") || deriveUsernameFromEmail(email);
-      const aliasKey = usernameDocKey(username);
-      const aliasRef = aliasKey ? doc(db, "login_aliases", aliasKey) : null;
+      const aliasKeys = Array.from(
+        new Set(
+          [usernameDocKey(username), usernameDocKey(deriveUsernameFromEmail(email))].filter(
+            Boolean,
+          ),
+        ),
+      );
       const chatRef = uid ? doc(db, "assistant_chats", assistantChatDocId(uid, mosqueId)) : null;
 
-      const [profileSnap, aliasSnap, chatSnap] = await Promise.all([
+      const [profileSnap, aliasSnaps, chatSnap] = await Promise.all([
         uid && uid !== caller.uid ? getDoc(doc(db, "staff_profiles", uid)).catch(() => null) : null,
-        aliasRef ? getDoc(aliasRef).catch(() => null) : null,
+        Promise.all(aliasKeys.map((k) => getDoc(doc(db, "login_aliases", k)).catch(() => null))),
         chatRef ? getDoc(chatRef).catch(() => null) : null,
       ]);
 
@@ -552,8 +577,10 @@ export async function deleteMosqueFirestore(mosqueId: string): Promise<void> {
       if (profileSnap?.exists()) {
         batch.delete(profileSnap.ref);
       }
-      if (aliasSnap?.exists() && aliasRef) {
-        batch.delete(aliasRef);
+      for (const aliasSnap of aliasSnaps) {
+        if (aliasSnap?.exists()) {
+          batch.delete(aliasSnap.ref);
+        }
       }
       if (chatSnap?.exists() && chatRef) {
         batch.delete(chatRef);
@@ -561,8 +588,36 @@ export async function deleteMosqueFirestore(mosqueId: string): Promise<void> {
       await runWithRetry(() => batch.commit());
     }
 
-    await deleteDoc(doc(db, "mosques", mosqueId, "public_results", "latest")).catch(() => {});
-    await deleteDoc(doc(db, "mosques", mosqueId));
+    // Delete any primary admin assistant_chats documents scoped to this mosque
+    const primaryUids = Array.from(
+      new Set([
+        caller.uid,
+        ...primarySnap.docs.map((p) => String(p.data()["uid"] ?? "")).filter(Boolean),
+      ]),
+    );
+    const primaryChatSnaps = await Promise.all(
+      primaryUids.map((uid) =>
+        getDoc(doc(db, "assistant_chats", assistantChatDocId(uid, mosqueId))).catch(() => null),
+      ),
+    );
+    const existingPrimaryChats = primaryChatSnaps.filter((s): s is NonNullable<typeof s> =>
+      Boolean(s?.exists()),
+    );
+    for (let i = 0; i < existingPrimaryChats.length; i += DELETE_BATCH_LIMIT) {
+      const batch = writeBatch(db);
+      for (const chatSnap of existingPrimaryChats.slice(i, i + DELETE_BATCH_LIMIT)) {
+        batch.delete(chatSnap.ref);
+      }
+      await runWithRetry(() => batch.commit());
+    }
+
+    const pubSnap = await getDoc(doc(db, "mosques", mosqueId, "public_results", "latest")).catch(
+      () => null,
+    );
+    if (pubSnap?.exists()) {
+      await runWithRetry(() => deleteDoc(pubSnap.ref));
+    }
+    await runWithRetry(() => deleteDoc(doc(db, "mosques", mosqueId)));
     clearAuthSessionMetaCache();
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, path);
@@ -864,11 +919,13 @@ export async function exportMultiMosqueAttendanceFirestore(
 function mapStaffDocToView(
   d: { id: string; data: () => Record<string, unknown> },
   mosqueName: string | null,
+  bootstrapAdminUid?: string | null,
 ): StaffAccountView {
   const data = d.data();
   const email = String(data["email"] ?? "");
   const uid = String(data["uid"] ?? "");
   const isPrimaryAdmin = data["isPrimaryAdmin"] === true;
+  const isBootstrapAdmin = Boolean(uid && bootstrapAdminUid && uid === bootstrapAdminUid);
   return {
     id: d.id,
     uid: uid || null,
@@ -878,6 +935,7 @@ function mapStaffDocToView(
     firebaseLinked: Boolean(uid),
     role: data["role"] === "admin" ? "admin" : "teacher",
     isPrimaryAdmin,
+    ...(isPrimaryAdmin ? { isBootstrapAdmin } : {}),
     mosqueId: typeof data["mosqueId"] === "string" ? data["mosqueId"] : null,
     mosqueName,
     createdAt: toIsoString(data["createdAt"]),
@@ -885,17 +943,45 @@ function mapStaffDocToView(
   };
 }
 
+export async function listPrimaryAdminsFirestore(): Promise<StaffAccountView[]> {
+  const path = "staff_accounts";
+  try {
+    const caller = await resolveCallerProfile();
+    if (!caller.isPrimaryAdmin) {
+      throw new ApiError("عرض المدراء الأساسيين متاح للمدير الأساسي فقط", 403);
+    }
+    const [primarySnap, bootstrapAdminUid] = await Promise.all([
+      getDocs(query(collection(db, "staff_accounts"), where("isPrimaryAdmin", "==", true))),
+      fetchBootstrapAdminUid(),
+    ]);
+    return primarySnap.docs
+      .map((d) => mapStaffDocToView(d, null, bootstrapAdminUid))
+      .sort((a, b) => {
+        if (Boolean(a.isBootstrapAdmin) !== Boolean(b.isBootstrapAdmin)) {
+          return a.isBootstrapAdmin ? -1 : 1;
+        }
+        return a.name.localeCompare(b.name, "ar");
+      });
+  } catch (err) {
+    if (err instanceof ApiError) throw err;
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
 export async function listStaffAccountsFirestore(mosqueId: string): Promise<StaffAccountView[]> {
   const path = "staff_accounts";
   try {
     const caller = await resolveCallerProfile();
-    const [mosqueSnap, mosqueStaffSnap] = await Promise.all([
+    const [mosqueSnap, mosqueStaffSnap, bootstrapAdminUid] = await Promise.all([
       getDoc(doc(db, "mosques", mosqueId)),
       getDocs(query(collection(db, "staff_accounts"), where("mosqueId", "==", mosqueId))),
+      caller.isPrimaryAdmin ? fetchBootstrapAdminUid() : Promise.resolve(null),
     ]);
     const mosqueName = mosqueSnap.exists() ? String(mosqueSnap.data()["name"] ?? "") : null;
 
-    const views = mosqueStaffSnap.docs.map((d) => mapStaffDocToView(d, mosqueName));
+    const views = mosqueStaffSnap.docs.map((d) =>
+      mapStaffDocToView(d, mosqueName, bootstrapAdminUid),
+    );
 
     if (caller.isPrimaryAdmin) {
       const primarySnap = await getDocs(
@@ -903,13 +989,16 @@ export async function listStaffAccountsFirestore(mosqueId: string): Promise<Staf
       );
       for (const pDoc of primarySnap.docs) {
         if (!views.some((v) => v.id === pDoc.id)) {
-          views.push(mapStaffDocToView(pDoc, null));
+          views.push(mapStaffDocToView(pDoc, null, bootstrapAdminUid));
         }
       }
     }
 
     return views.sort((a, b) => {
       if (a.isPrimaryAdmin !== b.isPrimaryAdmin) return a.isPrimaryAdmin ? -1 : 1;
+      if (Boolean(a.isBootstrapAdmin) !== Boolean(b.isBootstrapAdmin)) {
+        return a.isBootstrapAdmin ? -1 : 1;
+      }
       return a.name.localeCompare(b.name, "ar");
     });
   } catch (err) {
@@ -989,19 +1078,33 @@ async function assertUsernameAvailable(
 }
 
 export async function createStaffAccountFirestore(input: {
-  mosqueId: string;
+  mosqueId?: string | null;
   name: string;
   username?: string;
   password?: string;
   role: StaffRole;
+  isPrimaryAdmin?: boolean;
   email?: string | null;
 }): Promise<StaffAccountView> {
   const caller = await resolveCallerProfile();
   if (caller.role !== "admin") {
     throw new ApiError("إنشاء الحسابات متاح للمدير فقط", 403);
   }
-  if (!caller.isPrimaryAdmin && caller.mosqueId !== input.mosqueId) {
-    throw new ApiError("لا تملك صلاحية إضافة موظف لمسجد آخر", 403);
+
+  const targetIsPrimary = Boolean(input.isPrimaryAdmin);
+  const targetMosqueId = targetIsPrimary ? null : input.mosqueId?.trim() || null;
+
+  if (targetIsPrimary) {
+    if (!caller.isPrimaryAdmin) {
+      throw new ApiError("إنشاء حساب مدير أساسي متاح للمدير الأساسي فقط", 403);
+    }
+  } else {
+    if (!targetMosqueId) {
+      throw new ApiError("اختر المسجد أولاً", 400);
+    }
+    if (!caller.isPrimaryAdmin && caller.mosqueId !== targetMosqueId) {
+      throw new ApiError("لا تملك صلاحية إضافة موظف لمسجد آخر", 403);
+    }
   }
 
   const loginSeed = (input.username ?? input.email ?? "").trim();
@@ -1014,7 +1117,7 @@ export async function createStaffAccountFirestore(input: {
     name: input.name,
     username: loginSeed,
     password,
-    role: input.role,
+    role: targetIsPrimary ? "admin" : input.role,
     requirePassword: true,
   });
   if (!validated.ok) {
@@ -1022,7 +1125,7 @@ export async function createStaffAccountFirestore(input: {
   }
 
   const finalUsername = validated.username;
-  await assertUsernameAvailable(finalUsername, input.mosqueId, {
+  await assertUsernameAvailable(finalUsername, targetMosqueId, {
     isPrimaryCaller: caller.isPrimaryAdmin,
   });
 
@@ -1073,8 +1176,8 @@ export async function createStaffAccountFirestore(input: {
   const path = `staff_accounts/${key}`;
 
   try {
-    const mosqueSnap = await getDoc(doc(db, "mosques", input.mosqueId));
-    const mosqueName = mosqueSnap.exists() ? String(mosqueSnap.data()["name"] ?? "") : null;
+    const mosqueSnap = targetMosqueId ? await getDoc(doc(db, "mosques", targetMosqueId)) : null;
+    const mosqueName = mosqueSnap?.exists() ? String(mosqueSnap.data()["name"] ?? "") : null;
 
     const batch = writeBatch(db);
     batch.set(doc(db, "staff_accounts", key), {
@@ -1082,8 +1185,8 @@ export async function createStaffAccountFirestore(input: {
       email: actualAuthEmail,
       username: finalUsername,
       role: validated.role,
-      isPrimaryAdmin: false,
-      mosqueId: input.mosqueId,
+      isPrimaryAdmin: targetIsPrimary,
+      mosqueId: targetMosqueId,
       uid: createdUid,
       status,
       createdAt: serverTimestamp(),
@@ -1097,8 +1200,8 @@ export async function createStaffAccountFirestore(input: {
         username: finalUsername,
         name: validated.name,
         role: validated.role,
-        isPrimaryAdmin: false,
-        mosqueId: input.mosqueId,
+        isPrimaryAdmin: targetIsPrimary,
+        mosqueId: targetMosqueId,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -1106,8 +1209,8 @@ export async function createStaffAccountFirestore(input: {
         username: finalUsername,
         authEmail: actualAuthEmail,
         uid: createdUid,
-        mosqueId: input.mosqueId,
-        isPrimaryAdmin: false,
+        mosqueId: targetMosqueId,
+        isPrimaryAdmin: targetIsPrimary,
         updatedAt: serverTimestamp(),
         updatedByUid: caller.uid,
       });
@@ -1117,13 +1220,15 @@ export async function createStaffAccountFirestore(input: {
     const nowIso = new Date().toISOString();
     return {
       id: key,
+      uid: createdUid || null,
       name: validated.name,
       username: finalUsername,
       email: actualAuthEmail,
       firebaseLinked: Boolean(createdUid),
       role: validated.role,
-      isPrimaryAdmin: false,
-      mosqueId: input.mosqueId,
+      isPrimaryAdmin: targetIsPrimary,
+      isBootstrapAdmin: false,
+      mosqueId: targetMosqueId,
       mosqueName,
       createdAt: nowIso,
       updatedAt: nowIso,
@@ -1193,23 +1298,26 @@ export async function updateStaffAccountFirestore(
     }
 
     const bootstrapAdminUid = await fetchBootstrapAdminUid();
-    const isBootstrapTarget =
-      isPrimary || Boolean(uid && bootstrapAdminUid && uid === bootstrapAdminUid);
-    if (isBootstrapTarget) {
+    const isBootstrapTarget = Boolean(uid && bootstrapAdminUid && uid === bootstrapAdminUid);
+    const isSelfTarget = Boolean(uid && uid === caller.uid);
+    if (isPrimary) {
       if (validated.role !== "admin") {
         throw new Error("لا يمكن تغيير دور المدير الأساسي");
       }
-      if (validated.username !== existingUsername || hasNewPassword) {
-        throw new Error("لا يمكن تعديل اسم المستخدم أو كلمة المرور لحساب المدير الأساسي من هنا");
+      if (
+        (isBootstrapTarget || isSelfTarget) &&
+        (validated.username !== existingUsername || hasNewPassword)
+      ) {
+        throw new Error("لا يمكن تعديل اسم المستخدم أو كلمة المرور لهذا الحساب من هنا");
       }
     }
-    if (uid && uid === caller.uid && validated.role !== "admin") {
+    if (isSelfTarget && validated.role !== "admin") {
       throw new Error("لا يمكنك إلغاء صلاحية الإدارة عن حسابك الحالي");
     }
 
     const usernameChanged = validated.username !== existingUsername;
     if (usernameChanged) {
-      await assertUsernameAvailable(validated.username, mosqueId, {
+      await assertUsernameAvailable(validated.username, isPrimary ? null : mosqueId, {
         excludeAccountId: accountId,
         excludeUid: uid,
         isPrimaryCaller: caller.isPrimaryAdmin,
@@ -1218,9 +1326,11 @@ export async function updateStaffAccountFirestore(
 
     const oldAliasKey = usernameDocKey(existingUsername);
     const newAliasKey = usernameDocKey(validated.username);
+    const targetMosqueId = isPrimary ? null : mosqueId;
+    const effectiveRole: StaffRole = isPrimary ? "admin" : validated.role;
 
     if (hasNewPassword) {
-      if (!mosqueId) {
+      if (!isPrimary && !targetMosqueId) {
         throw new ApiError("تعذّر تحديث كلمة المرور لحساب غير مرتبط بمسجد", 400);
       }
 
@@ -1258,9 +1368,9 @@ export async function updateStaffAccountFirestore(
         name: validated.name,
         email: newAuthEmail,
         username: validated.username,
-        role: validated.role,
-        isPrimaryAdmin: false,
-        mosqueId,
+        role: effectiveRole,
+        isPrimaryAdmin: isPrimary,
+        mosqueId: targetMosqueId,
         uid: newUid,
         status: "active",
         createdAt: serverTimestamp(),
@@ -1272,9 +1382,9 @@ export async function updateStaffAccountFirestore(
         email: newAuthEmail,
         username: validated.username,
         name: validated.name,
-        role: validated.role,
-        isPrimaryAdmin: false,
-        mosqueId,
+        role: effectiveRole,
+        isPrimaryAdmin: isPrimary,
+        mosqueId: targetMosqueId,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -1282,8 +1392,8 @@ export async function updateStaffAccountFirestore(
         username: validated.username,
         authEmail: newAuthEmail,
         uid: newUid,
-        mosqueId,
-        isPrimaryAdmin: false,
+        mosqueId: targetMosqueId,
+        isPrimaryAdmin: isPrimary,
         updatedAt: serverTimestamp(),
         updatedByUid: caller.uid,
       });
@@ -1299,13 +1409,15 @@ export async function updateStaffAccountFirestore(
       const nowIso = new Date().toISOString();
       return {
         id: newAccountId,
+        uid: newUid,
         name: validated.name,
         username: validated.username,
         email: newAuthEmail,
         firebaseLinked: true,
-        role: validated.role,
-        isPrimaryAdmin: false,
-        mosqueId,
+        role: effectiveRole,
+        isPrimaryAdmin: isPrimary,
+        isBootstrapAdmin: isBootstrapTarget,
+        mosqueId: targetMosqueId,
         createdAt: toIsoString(data["createdAt"]),
         updatedAt: nowIso,
       };
@@ -1322,24 +1434,29 @@ export async function updateStaffAccountFirestore(
     batch.update(doc(db, "staff_accounts", accountId), {
       name: validated.name,
       username: validated.username,
-      role: validated.role,
+      role: effectiveRole,
       updatedAt: serverTimestamp(),
     });
     if (profileSnap?.exists()) {
       batch.update(profileSnap.ref, {
         name: validated.name,
         username: validated.username,
-        role: validated.role,
+        role: effectiveRole,
         updatedAt: serverTimestamp(),
       });
     }
-    if (!isPrimary && mosqueId && uid) {
+    if (
+      uid &&
+      (isPrimary || targetMosqueId) &&
+      !isBootstrapTarget &&
+      !(isPrimary && isSelfTarget)
+    ) {
       batch.set(doc(db, "login_aliases", newAliasKey), {
         username: validated.username,
         authEmail: email,
         uid,
-        mosqueId,
-        isPrimaryAdmin: false,
+        mosqueId: targetMosqueId,
+        isPrimaryAdmin: isPrimary,
         updatedAt: serverTimestamp(),
         updatedByUid: caller.uid,
       });
@@ -1352,13 +1469,15 @@ export async function updateStaffAccountFirestore(
     const nowIso = new Date().toISOString();
     return {
       id: accountId,
+      uid: uid || null,
       name: validated.name,
       username: validated.username,
       email,
       firebaseLinked: Boolean(uid),
-      role: validated.role,
+      role: effectiveRole,
       isPrimaryAdmin: isPrimary,
-      mosqueId,
+      isBootstrapAdmin: isBootstrapTarget,
+      mosqueId: targetMosqueId,
       createdAt: toIsoString(data["createdAt"]),
       updatedAt: nowIso,
     };
@@ -1371,7 +1490,8 @@ export async function updateStaffAccountFirestore(
           err.message.includes("كلمة المرور") ||
           err.message.includes("اسم المستخدم") ||
           err.message.includes("الاسم") ||
-          err.message.includes("صلاحية")))
+          err.message.includes("صلاحية") ||
+          err.message.includes("الحساب")))
     ) {
       throw err;
     }
@@ -1387,7 +1507,10 @@ export async function deleteStaffAccountFirestore(accountId: string): Promise<vo
 
   const path = `staff_accounts/${accountId}`;
   try {
-    const snap = await getDoc(doc(db, "staff_accounts", accountId));
+    const [snap, bootstrapAdminUid] = await Promise.all([
+      getDoc(doc(db, "staff_accounts", accountId)),
+      fetchBootstrapAdminUid(),
+    ]);
     if (!snap.exists()) {
       throw new ApiError("الحساب غير موجود", 404);
     }
@@ -1400,12 +1523,13 @@ export async function deleteStaffAccountFirestore(accountId: string): Promise<vo
     const isPrimary = data["isPrimaryAdmin"] === true;
     const mosqueId = typeof data["mosqueId"] === "string" ? data["mosqueId"] : null;
     const existingRole: StaffRole = data["role"] === "admin" ? "admin" : "teacher";
+    const isBootstrapTarget = Boolean(uid && bootstrapAdminUid && uid === bootstrapAdminUid);
 
-    if (isPrimary) {
-      throw new Error("لا يمكن حذف حساب المدير الأساسي");
-    }
     if (uid && uid === caller.uid) {
       throw new Error("لا يمكنك حذف حسابك الحالي");
+    }
+    if (isBootstrapTarget) {
+      throw new Error("لا يمكن حذف حساب المدير الأساسي الرئيسي للنظام");
     }
     if (
       !canDeleteStaffAccount(caller, {
@@ -1413,6 +1537,7 @@ export async function deleteStaffAccountFirestore(accountId: string): Promise<vo
         role: existingRole,
         isPrimaryAdmin: isPrimary,
         mosqueId,
+        isBootstrapAdmin: isBootstrapTarget,
       })
     ) {
       throw new ApiError(
@@ -1423,29 +1548,72 @@ export async function deleteStaffAccountFirestore(accountId: string): Promise<vo
       );
     }
 
-    const aliasKey = usernameDocKey(existingUsername);
-    const aliasRef = aliasKey ? doc(db, "login_aliases", aliasKey) : null;
-    const chatRef =
-      uid && mosqueId ? doc(db, "assistant_chats", assistantChatDocId(uid, mosqueId)) : null;
+    const profileSnap = uid
+      ? await getDoc(doc(db, "staff_profiles", uid)).catch(() => null)
+      : caller.isPrimaryAdmin && email
+        ? ((
+            await getDocs(
+              query(collection(db, "staff_profiles"), where("email", "==", normalizeEmail(email))),
+            ).catch(() => null)
+          )?.docs[0] ?? null)
+        : null;
+    const effectiveUid = uid || (profileSnap?.exists() ? profileSnap.id : "");
 
-    const [profileSnap, aliasSnap, chatSnap] = await Promise.all([
-      uid ? getDoc(doc(db, "staff_profiles", uid)).catch(() => null) : null,
-      aliasRef ? getDoc(aliasRef).catch(() => null) : null,
-      chatRef ? getDoc(chatRef).catch(() => null) : null,
+    const profileUsername = profileSnap?.exists()
+      ? normalizeEmail(String(profileSnap.data()["username"] ?? ""))
+      : "";
+    const aliasKeys = Array.from(
+      new Set(
+        [
+          usernameDocKey(existingUsername),
+          usernameDocKey(deriveUsernameFromEmail(email)),
+          usernameDocKey(profileUsername),
+        ].filter(Boolean),
+      ),
+    );
+
+    const chatKeys: string[] = [];
+    if (effectiveUid && mosqueId) {
+      chatKeys.push(assistantChatDocId(effectiveUid, mosqueId));
+    } else if (effectiveUid && isPrimary) {
+      const mosquesSnap = await getDocs(collection(db, "mosques")).catch(() => null);
+      if (mosquesSnap) {
+        for (const mDoc of mosquesSnap.docs) {
+          chatKeys.push(assistantChatDocId(effectiveUid, mDoc.id));
+        }
+      }
+    }
+
+    const [aliasSnaps, chatSnaps] = await Promise.all([
+      Promise.all(aliasKeys.map((k) => getDoc(doc(db, "login_aliases", k)).catch(() => null))),
+      Promise.all(chatKeys.map((k) => getDoc(doc(db, "assistant_chats", k)).catch(() => null))),
     ]);
 
-    const batch = writeBatch(db);
-    batch.delete(doc(db, "staff_accounts", accountId));
+    const refsToDelete = new Map<string, ReturnType<typeof doc>>();
+    const accountRef = doc(db, "staff_accounts", accountId);
+    refsToDelete.set(accountRef.path, accountRef);
     if (profileSnap?.exists()) {
-      batch.delete(profileSnap.ref);
+      refsToDelete.set(profileSnap.ref.path, profileSnap.ref);
     }
-    if (aliasSnap?.exists() && aliasRef) {
-      batch.delete(aliasRef);
+    for (const aliasSnap of aliasSnaps) {
+      if (aliasSnap?.exists()) {
+        refsToDelete.set(aliasSnap.ref.path, aliasSnap.ref);
+      }
     }
-    if (chatSnap?.exists() && chatRef) {
-      batch.delete(chatRef);
+    for (const chatSnap of chatSnaps) {
+      if (chatSnap?.exists()) {
+        refsToDelete.set(chatSnap.ref.path, chatSnap.ref);
+      }
     }
-    await runWithRetry(() => batch.commit());
+
+    const allRefs = Array.from(refsToDelete.values());
+    for (let i = 0; i < allRefs.length; i += DELETE_BATCH_LIMIT) {
+      const batch = writeBatch(db);
+      for (const ref of allRefs.slice(i, i + DELETE_BATCH_LIMIT)) {
+        batch.delete(ref);
+      }
+      await runWithRetry(() => batch.commit());
+    }
   } catch (err) {
     if (
       err instanceof ApiError ||
@@ -1524,34 +1692,47 @@ export async function fetchMosqueSettingsFirestore(
 
 const syncTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const inFlightSyncs = new Set<string>();
+const pendingResyncs = new Set<string>();
 
 async function syncPublicResultsForMosque(mosqueId: string, forcedOpen?: boolean): Promise<void> {
-  if (inFlightSyncs.has(mosqueId)) return;
+  const existingTimer = syncTimers.get(mosqueId);
+  if (existingTimer) {
+    clearTimeout(existingTimer);
+    syncTimers.delete(mosqueId);
+  }
+  if (inFlightSyncs.has(mosqueId)) {
+    pendingResyncs.add(mosqueId);
+    return;
+  }
   inFlightSyncs.add(mosqueId);
   try {
-    const caller = await resolveCallerProfile();
-    const mosqueSnap = await getDoc(doc(db, "mosques", mosqueId));
-    if (!mosqueSnap.exists()) return;
-    const isOpen =
-      forcedOpen !== undefined ? forcedOpen : Boolean(mosqueSnap.data()["resultsPublic"]);
-    const [students, attendance] = await Promise.all([
-      fetchStudentsFirestore(mosqueId),
-      fetchAllAttendanceFirestore(mosqueId),
-    ]);
-    const rows = computePublicLeaderboard(students, attendance);
-    await runWithRetry(() =>
-      setDoc(doc(db, "mosques", mosqueId, "public_results", "latest"), {
-        mosqueId,
-        results_public: isOpen,
-        rows,
-        updatedAt: serverTimestamp(),
-        updatedByUid: caller.uid,
-      }),
-    );
+    do {
+      pendingResyncs.delete(mosqueId);
+      const caller = await resolveCallerProfile();
+      const mosqueSnap = await getDoc(doc(db, "mosques", mosqueId));
+      if (!mosqueSnap.exists()) return;
+      const isOpen =
+        forcedOpen !== undefined ? forcedOpen : Boolean(mosqueSnap.data()["resultsPublic"]);
+      const [students, attendance] = await Promise.all([
+        fetchStudentsFirestore(mosqueId),
+        fetchAllAttendanceFirestore(mosqueId),
+      ]);
+      const rows = computePublicLeaderboard(students, attendance);
+      await runWithRetry(() =>
+        setDoc(doc(db, "mosques", mosqueId, "public_results", "latest"), {
+          mosqueId,
+          results_public: isOpen,
+          rows,
+          updatedAt: serverTimestamp(),
+          updatedByUid: caller.uid,
+        }),
+      );
+    } while (pendingResyncs.has(mosqueId));
   } catch {
     /* non-blocking background snapshot sync */
   } finally {
     inFlightSyncs.delete(mosqueId);
+    pendingResyncs.delete(mosqueId);
   }
 }
 
@@ -1562,7 +1743,7 @@ function schedulePublicResultsSync(mosqueId: string): void {
   const timer = setTimeout(() => {
     syncTimers.delete(mosqueId);
     void syncPublicResultsForMosque(mosqueId);
-  }, 3_500);
+  }, 1_500);
   syncTimers.set(mosqueId, timer);
 }
 
@@ -2115,9 +2296,15 @@ export async function deleteStudentFirestore(mosqueId: string, id: string): Prom
   }
   const path = `mosques/${mosqueId}/students/${id}`;
   try {
-    const [globalAttSnap, legacyAttSnap] = await Promise.all([
+    const [globalHomeAttSnap, globalRecAttSnap, legacyAttSnap] = await Promise.all([
       getDocs(
         query(collection(db, "global_attendance"), where("home_mosque_id", "==", mosqueId)),
+      ).catch((err) => {
+        if (isPermissionDeniedError(err)) return null;
+        throw err;
+      }),
+      getDocs(
+        query(collection(db, "global_attendance"), where("recorded_mosque_id", "==", mosqueId)),
       ).catch((err) => {
         if (isPermissionDeniedError(err)) return null;
         throw err;
@@ -2126,10 +2313,19 @@ export async function deleteStudentFirestore(mosqueId: string, id: string): Prom
         query(collection(db, "mosques", mosqueId, "attendance"), where("student_id", "==", id)),
       ),
     ]);
-    const matchingGlobalDocs = globalAttSnap
-      ? globalAttSnap.docs.filter((d) => d.data()["student_id"] === id)
-      : [];
-    const docsToDelete = [...matchingGlobalDocs, ...legacyAttSnap.docs];
+    const docsByPath = new Map<string, (typeof legacyAttSnap.docs)[number]>();
+    for (const snap of [globalHomeAttSnap, globalRecAttSnap]) {
+      if (!snap) continue;
+      for (const d of snap.docs) {
+        if (d.data()["student_id"] === id) {
+          docsByPath.set(d.ref.path, d);
+        }
+      }
+    }
+    for (const d of legacyAttSnap.docs) {
+      docsByPath.set(d.ref.path, d);
+    }
+    const docsToDelete = Array.from(docsByPath.values());
 
     for (let i = 0; i < docsToDelete.length; i += DELETE_BATCH_LIMIT) {
       const batch = writeBatch(db);
