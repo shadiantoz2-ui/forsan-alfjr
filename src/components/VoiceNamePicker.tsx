@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { ApiError } from "@/lib/api-client";
 import {
   cleanDisplayName,
   collapseRepeatedPhrases,
@@ -85,6 +86,7 @@ type Props = {
   students: Student[];
   onConfirm: (student: Student) => Promise<ConfirmResult>;
   onRegister: (name: string) => Promise<RegisterResult>;
+  currentMosqueId?: string | null;
   prompt?: string;
   successText?: (name: string) => string;
   duplicateText?: (name: string) => string;
@@ -95,6 +97,7 @@ export function VoiceNamePicker({
   students,
   onConfirm,
   onRegister,
+  currentMosqueId = null,
   prompt = "اضغط على الزر وقل اسمك وكنيتك",
   successText = (n) => `تم تسجيل حضور ${n}`,
   duplicateText = (n) => `${n} مسجّل حضوره مسبقاً`,
@@ -553,8 +556,11 @@ export function VoiceNamePicker({
           ? { kind: "duplicate", name: student.full_name, reason: "attendance" }
           : { kind: "done", name: student.full_name },
       );
-    } catch {
-      setPhase({ kind: "error", message: "تعذّر الحفظ، حاول مرة أخرى" });
+    } catch (err) {
+      setPhase({
+        kind: "error",
+        message: err instanceof ApiError ? err.message : "تعذّر الحفظ، حاول مرة أخرى",
+      });
     } finally {
       inFlightSaveRef.current = false;
     }
@@ -584,9 +590,12 @@ export function VoiceNamePicker({
         return;
       }
       await confirm(res.student);
-    } catch {
+    } catch (err) {
       inFlightSaveRef.current = false;
-      setPhase({ kind: "error", message: "تعذّر تسجيل الطالب، حاول مرة أخرى" });
+      setPhase({
+        kind: "error",
+        message: err instanceof ApiError ? err.message : "تعذّر تسجيل الطالب، حاول مرة أخرى",
+      });
     }
   };
 
@@ -792,6 +801,13 @@ export function VoiceNamePicker({
                 <p className="font-display mt-2 text-3xl text-gradient-gold md:text-4xl">
                   {phase.matches[0]?.item.full_name}
                 </p>
+                {phase.matches[0]?.item.homeMosqueName &&
+                  currentMosqueId &&
+                  phase.matches[0]?.item.homeMosqueId !== currentMosqueId && (
+                    <p className="mt-1.5 text-xs text-muted-foreground">
+                      مسجّل في: {phase.matches[0].item.homeMosqueName}
+                    </p>
+                  )}
               </div>
               <div className="mt-6 grid grid-cols-2 gap-3 sm:mx-auto sm:max-w-md">
                 <Button
@@ -816,7 +832,11 @@ export function VoiceNamePicker({
                         onClick={() => confirm(m.item)}
                         className="cursor-pointer rounded-full border border-border bg-secondary/60 px-4 py-2 text-sm transition-colors hover:border-primary hover:text-primary"
                       >
-                        {m.item.full_name}
+                        {m.item.homeMosqueName &&
+                        currentMosqueId &&
+                        m.item.homeMosqueId !== currentMosqueId
+                          ? `${m.item.full_name} (${m.item.homeMosqueName})`
+                          : m.item.full_name}
                       </button>
                     ))}
                   </div>

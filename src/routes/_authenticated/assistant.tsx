@@ -20,12 +20,12 @@ const ChatSkeleton = () => (
 export const Route = createFileRoute("/_authenticated/assistant")({
   head: () => ({
     meta: [
-      { title: "المساعد الذكي — رجال الفجر" },
-      { name: "description", content: "اسأل المساعد الذكي عن الطلاب وأيام الحضور في رجال الفجر." },
-      { property: "og:title", content: "المساعد الذكي — رجال الفجر" },
+      { title: "المساعد الذكي — فرسان الفجر" },
+      { name: "description", content: "اسأل المساعد الذكي عن الطلاب وأيام الحضور في فرسان الفجر." },
+      { property: "og:title", content: "المساعد الذكي — فرسان الفجر" },
       {
         property: "og:description",
-        content: "اسأل المساعد الذكي عن الطلاب وأيام الحضور في رجال الفجر.",
+        content: "اسأل المساعد الذكي عن الطلاب وأيام الحضور في فرسان الفجر.",
       },
       { property: "og:type", content: "website" },
       { name: "twitter:card", content: "summary_large_image" },

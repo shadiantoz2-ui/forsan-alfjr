@@ -61,9 +61,9 @@ import { cn } from "@/lib/utils";
 export const Route = createFileRoute("/_authenticated/admin")({
   head: () => ({
     meta: [
-      { title: "الإدارة — رجال الفجر" },
+      { title: "الإدارة — فرسان الفجر" },
       { name: "description", content: "إدارة حسابات المعلمين والمديرين وإظهار النتائج للعامة." },
-      { property: "og:title", content: "الإدارة — رجال الفجر" },
+      { property: "og:title", content: "الإدارة — فرسان الفجر" },
       {
         property: "og:description",
         content: "إدارة حسابات المعلمين والمديرين وإظهار النتائج للعامة.",
@@ -1089,9 +1089,20 @@ function AdminPage() {
                         key={row.id}
                         className="flex items-center justify-between gap-3 py-2.5 text-sm"
                       >
-                        <span className="flex items-center gap-2">
-                          <span className="w-6 text-xs text-muted-foreground">{idx + 1}</span>
-                          <span className="font-medium">{row.studentName}</span>
+                        <span className="flex min-w-0 items-center gap-2">
+                          <span className="w-6 shrink-0 text-xs text-muted-foreground">
+                            {idx + 1}
+                          </span>
+                          <span className="truncate font-medium">
+                            {row.studentName}
+                            {row.homeMosqueId &&
+                            row.homeMosqueId !== activeMosqueId &&
+                            row.homeMosqueName ? (
+                              <span className="ms-1.5 text-xs font-normal text-muted-foreground">
+                                ({row.homeMosqueName})
+                              </span>
+                            ) : null}
+                          </span>
                         </span>
                         <span className="text-xs text-muted-foreground" dir="ltr">
                           {new Date(row.recordedAt).toLocaleTimeString("en-GB", {

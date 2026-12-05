@@ -206,8 +206,8 @@ export function AppShell({
       <header className="relative mx-auto flex max-w-4xl flex-col items-center px-5 pt-3 text-center">
         <Link to="/" className="group flex flex-col items-center">
           <AlGhufranLogo
-            src={displayMosqueLogo || "/assets/rijal-alfajr-logo-gold.webp"}
-            alt={displayMosqueName ?? "رجال الفجر"}
+            src={displayMosqueLogo || "/assets/aistudio/5810063434425504094_120_6cb7dc45.jpg"}
+            alt={displayMosqueName ?? "فرسان الفجر"}
             compact={compact}
             className="transition-transform duration-500 group-hover:scale-[1.03]"
           />
@@ -218,10 +218,10 @@ export function AppShell({
               compact ? "mt-1.5 text-3xl" : "mt-3 text-4xl md:text-5xl",
             )}
           >
-            {displayMosqueName ?? "رجال الفجر"}
+            {displayMosqueName ?? "فرسان الفجر"}
           </h1>
           {displayMosqueName && (
-            <p className="-mt-1 text-xs font-medium text-muted-foreground">برنامج رجال الفجر</p>
+            <p className="-mt-1 text-xs font-medium text-muted-foreground">برنامج فرسان الفجر</p>
           )}
         </Link>
         {nav.length > 1 && (

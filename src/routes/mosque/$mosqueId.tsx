@@ -9,8 +9,8 @@ import { fetchSignedInSessionUser, publicMosqueResultsQuery } from "@/lib/data";
 export const Route = createFileRoute("/mosque/$mosqueId")({
   head: () => ({
     meta: [
-      { title: "نتائج حضور المسجد — رجال الفجر" },
-      { name: "description", content: "عدد أيام حضور كل طالب في المسجد ضمن برنامج رجال الفجر." },
+      { title: "نتائج حضور المسجد — فرسان الفجر" },
+      { name: "description", content: "عدد أيام حضور كل طالب في المسجد ضمن برنامج فرسان الفجر." },
       { property: "og:type", content: "website" },
     ],
   }),

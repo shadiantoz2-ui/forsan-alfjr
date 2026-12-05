@@ -310,7 +310,7 @@ export default function AssistantChatWindow({
         <AlGhufranLogo src={mosqueLogoUrl ?? null} alt={mosqueName ?? "شعار المسجد"} size="sm" />
         <div className="min-w-0 flex-1">
           <p className="font-display text-lg leading-snug">
-            {mosqueName ? `مساعد ${mosqueName}` : "مساعد رجال الفجر"}
+            {mosqueName ? `مساعد ${mosqueName}` : "مساعد فرسان الفجر"}
           </p>
           <p className="truncate text-xs text-muted-foreground">اسأل عن الطلاب وأيام الحضور</p>
         </div>

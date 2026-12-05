@@ -9,7 +9,7 @@ export async function downloadAttendanceExcel(
 ) {
   const ExcelJS = (await import("exceljs")).default;
   const wb = new ExcelJS.Workbook();
-  wb.creator = "رجال الفجر";
+  wb.creator = "فرسان الفجر";
 
   const dates = [...new Set(attendance.map((a) => a.attended_on))].sort();
   const byStudent = new Map<string, Set<string>>();
@@ -75,7 +75,7 @@ export async function downloadAttendanceExcel(
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = `حضور-رجال-الفجر-${label}.xlsx`;
+  a.download = `حضور-فرسان-الفجر-${label}.xlsx`;
   document.body.appendChild(a);
   a.click();
   a.remove();
@@ -95,7 +95,7 @@ export async function downloadMultiMosqueAttendanceExcel(
 ) {
   const ExcelJS = (await import("exceljs")).default;
   const wb = new ExcelJS.Workbook();
-  wb.creator = "رجال الفجر";
+  wb.creator = "فرسان الفجر";
 
   const gold = { type: "pattern", pattern: "solid", fgColor: { argb: "FFC89B3C" } } as const;
   const green = { type: "pattern", pattern: "solid", fgColor: { argb: "FFD8F0DF" } } as const;

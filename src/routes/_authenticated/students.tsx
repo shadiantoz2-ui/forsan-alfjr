@@ -71,10 +71,10 @@ import type { Student } from "@/lib/types";
 export const Route = createFileRoute("/_authenticated/students")({
   head: () => ({
     meta: [
-      { title: "قائمة الطلاب — رجال الفجر" },
-      { name: "description", content: "إدخال وإدارة أسماء طلاب رجال الفجر." },
-      { property: "og:title", content: "قائمة الطلاب — رجال الفجر" },
-      { property: "og:description", content: "إدخال وإدارة أسماء طلاب رجال الفجر." },
+      { title: "قائمة الطلاب — فرسان الفجر" },
+      { name: "description", content: "إدخال وإدارة أسماء طلاب فرسان الفجر." },
+      { property: "og:title", content: "قائمة الطلاب — فرسان الفجر" },
+      { property: "og:description", content: "إدخال وإدارة أسماء طلاب فرسان الفجر." },
       { property: "og:type", content: "website" },
       { name: "twitter:card", content: "summary_large_image" },
     ],
@@ -177,7 +177,11 @@ function StudentsPage() {
     return n ? students.filter((s) => normalizeName(s.full_name).includes(n)) : students;
   }, [q, students]);
 
-  const refresh = () => qc.invalidateQueries({ queryKey: ["students"] });
+  const refresh = () =>
+    Promise.all([
+      qc.invalidateQueries({ queryKey: ["students"] }),
+      qc.invalidateQueries({ queryKey: ["shared-students"] }),
+    ]);
 
   // Put newly saved students straight into the cached list (kept in name order) so they
   // show up instantly, instead of waiting for the whole roster to be downloaded again.
@@ -191,6 +195,7 @@ function StudentsPage() {
     });
     // Mark other cached copies stale without refetching now; they refresh on next use.
     void qc.invalidateQueries({ queryKey: ["students"], refetchType: "none" });
+    void qc.invalidateQueries({ queryKey: ["shared-students"] });
   };
 
   const openEdit = (student: Student) => {
@@ -260,8 +265,15 @@ function StudentsPage() {
     setBusy(true);
     try {
       const res = await addStudent(clean);
-      if (res.status === "duplicate") setDupes([clean]);
-      else if (res.status === "created") {
+      if (res.status === "duplicate") {
+        const label =
+          res.student?.homeMosqueId &&
+          res.student.homeMosqueId !== activeMosqueId &&
+          res.student.homeMosqueName
+            ? `${res.existing} (مسجّل في ${res.student.homeMosqueName})`
+            : res.existing;
+        setDupes([label]);
+      } else if (res.status === "created") {
         toast.success(`تمت إضافة ${res.student.full_name}`);
         setName("");
         setDupes([]);
@@ -700,9 +712,16 @@ function StudentsPage() {
                         key={row.id}
                         className="flex items-center justify-between gap-3 py-2.5 text-sm"
                       >
-                        <span className="flex items-center gap-2">
+                        <span className="flex flex-wrap items-center gap-2">
                           <span className="w-6 text-xs text-muted-foreground">{idx + 1}</span>
                           <span>{formatDateLong(row.attended_on)}</span>
+                          {row.recorded_mosque_id &&
+                          row.recorded_mosque_id !== activeMosqueId &&
+                          row.recorded_mosque_name ? (
+                            <span className="text-xs text-muted-foreground">
+                              ({row.recorded_mosque_name})
+                            </span>
+                          ) : null}
                         </span>
                         <span className="text-xs text-muted-foreground" dir="ltr">
                           {row.attended_on}

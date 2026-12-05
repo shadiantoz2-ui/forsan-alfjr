@@ -21,18 +21,27 @@ describe("Firestore REST :runQuery helpers", () => {
     expect(sub.url).toMatch(/\/documents\/mosques\/J1wUbndZ73TRAlt8QQxZ:runQuery$/);
   });
 
-  it("lists mosque students and attendance via :runQuery POST instead of documents.list GET", async () => {
+  it("lists mosque students and shared global_attendance via :runQuery POST", async () => {
     const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
       const url = String(input);
       expect(init?.method).toBe("POST");
-      expect(url).toMatch(/\/documents\/mosques\/J1wUbndZ73TRAlt8QQxZ:runQuery$/);
 
       const body = JSON.parse(String(init?.body ?? "{}")) as {
-        structuredQuery?: { from?: Array<{ collectionId?: string }> };
+        structuredQuery?: {
+          from?: Array<{ collectionId?: string }>;
+          where?: {
+            fieldFilter?: {
+              field?: { fieldPath?: string };
+              op?: string;
+              value?: { stringValue?: string };
+            };
+          };
+        };
       };
       const col = body.structuredQuery?.from?.[0]?.collectionId;
 
       if (col === "students") {
+        expect(url).toMatch(/\/documents\/mosques\/J1wUbndZ73TRAlt8QQxZ:runQuery$/);
         return new Response(
           JSON.stringify([
             {
@@ -58,13 +67,22 @@ describe("Firestore REST :runQuery helpers", () => {
         );
       }
 
+      expect(col).toBe("global_attendance");
+      expect(url).toMatch(/\/documents:runQuery$/);
+      expect(body.structuredQuery?.where?.fieldFilter).toEqual({
+        field: { fieldPath: "home_mosque_id" },
+        op: "EQUAL",
+        value: { stringValue: "J1wUbndZ73TRAlt8QQxZ" },
+      });
+
       return new Response(
         JSON.stringify([
           {
             document: {
-              name: "projects/p/databases/d/documents/mosques/J1wUbndZ73TRAlt8QQxZ/attendance/2026-12-04_s2",
+              name: "projects/p/databases/d/documents/global_attendance/2026-12-04_s2",
               fields: {
                 student_id: { stringValue: "s2" },
+                home_mosque_id: { stringValue: "J1wUbndZ73TRAlt8QQxZ" },
                 attended_on: { stringValue: "2026-12-04" },
                 createdAt: { timestampValue: "2026-12-04T05:00:00.000Z" },
               },

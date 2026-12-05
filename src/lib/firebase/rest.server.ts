@@ -420,10 +420,50 @@ export async function listMosqueAttendanceRest(
   idToken: string,
   mosqueId: string,
 ): Promise<Array<{ id: string; student_id: string; attended_on: string; created_at: string }>> {
-  const docs = await listFirestoreCollectionRest(
-    idToken,
-    `mosques/${encodeURIComponent(mosqueId)}/attendance`,
-  );
+  const { url, collectionId } = buildRunQueryEndpoint("global_attendance");
+  const structuredQuery = {
+    from: [{ collectionId }],
+    where: {
+      fieldFilter: {
+        field: { fieldPath: "home_mosque_id" },
+        op: "EQUAL",
+        value: { stringValue: mosqueId },
+      },
+    },
+    limit: 10000,
+  };
+  const res = await fetch(url, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ structuredQuery }),
+  });
+  if (!res.ok) {
+    const detail = await res.text().catch(() => "");
+    if (res.status === 403) {
+      const legacyDocs = await listFirestoreCollectionRest(
+        idToken,
+        `mosques/${encodeURIComponent(mosqueId)}/attendance`,
+      );
+      return legacyDocs.map((d) => ({
+        id: d.id,
+        student_id: String(d["student_id"] ?? ""),
+        attended_on: String(d["attended_on"] ?? ""),
+        created_at: String(d["createdAt"] ?? new Date().toISOString()),
+      }));
+    }
+    console.error(`Firestore REST LIST global_attendance failed (${res.status}):`, detail);
+    throw new Error(`Firestore REST LIST global_attendance failed: ${res.status}`);
+  }
+  const rows = (await res.json()) as Array<{ document?: FirestoreDoc }>;
+  const docs = Array.isArray(rows)
+    ? rows
+        .map((row) => row.document)
+        .filter((d): d is FirestoreDoc => Boolean(d))
+        .map((d) => decodeFirestoreDoc(d))
+    : [];
   return docs.map((d) => ({
     id: d.id,
     student_id: String(d["student_id"] ?? ""),

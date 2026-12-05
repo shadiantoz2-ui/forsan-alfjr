@@ -502,7 +502,7 @@ export async function parseAttendanceExcelBuffer(
 export async function downloadAttendanceTemplateExcel() {
   const ExcelJS = (await import("exceljs")).default;
   const wb = new ExcelJS.Workbook();
-  wb.creator = "رجال الفجر";
+  wb.creator = "فرسان الفجر";
 
   const today = new Date();
   const y = new Date(today);
@@ -543,7 +543,7 @@ export async function downloadAttendanceTemplateExcel() {
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = "نموذج-استيراد-حضور-رجال-الفجر.xlsx";
+  a.download = "نموذج-استيراد-حضور-فرسان-الفجر.xlsx";
   document.body.appendChild(a);
   a.click();
   a.remove();

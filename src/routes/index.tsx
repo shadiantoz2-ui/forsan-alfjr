@@ -12,12 +12,12 @@ import { fetchSignedInSessionUser, publicMosquesQuery } from "@/lib/data";
 export const Route = createFileRoute("/")({
   head: () => ({
     meta: [
-      { title: "رجال الفجر — المساجد المشاركة" },
-      { name: "description", content: "اختر المسجد للاطلاع على نتائج حضور طلاب رجال الفجر." },
-      { property: "og:title", content: "رجال الفجر — المساجد المشاركة" },
+      { title: "فرسان الفجر — المساجد المشاركة" },
+      { name: "description", content: "اختر المسجد للاطلاع على نتائج حضور طلاب فرسان الفجر." },
+      { property: "og:title", content: "فرسان الفجر — المساجد المشاركة" },
       {
         property: "og:description",
-        content: "اختر المسجد للاطلاع على نتائج حضور طلاب رجال الفجر.",
+        content: "اختر المسجد للاطلاع على نتائج حضور طلاب فرسان الفجر.",
       },
       { property: "og:type", content: "website" },
       { name: "twitter:card", content: "summary_large_image" },

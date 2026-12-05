@@ -34,12 +34,15 @@ export const Route = createFileRoute("/auth")({
   },
   head: () => ({
     meta: [
-      { title: "دخول الإدارة والمعلمين — رجال الفجر" },
-      { name: "description", content: "تسجيل دخول الإدارة والمعلمين لتسجيل حضور طلاب رجال الفجر." },
-      { property: "og:title", content: "دخول الإدارة والمعلمين — رجال الفجر" },
+      { title: "دخول الإدارة والمعلمين — فرسان الفجر" },
+      {
+        name: "description",
+        content: "تسجيل دخول الإدارة والمعلمين لتسجيل حضور طلاب فرسان الفجر.",
+      },
+      { property: "og:title", content: "دخول الإدارة والمعلمين — فرسان الفجر" },
       {
         property: "og:description",
-        content: "تسجيل دخول الإدارة والمعلمين لتسجيل حضور طلاب رجال الفجر.",
+        content: "تسجيل دخول الإدارة والمعلمين لتسجيل حضور طلاب فرسان الفجر.",
       },
       { property: "og:type", content: "website" },
       { name: "twitter:card", content: "summary_large_image" },

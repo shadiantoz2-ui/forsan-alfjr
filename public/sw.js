@@ -1,13 +1,13 @@
-const CACHE_NAME = "rijal-alfajr-v4";
+const CACHE_NAME = "forsan-alfajr-v5";
 const PRECACHE_URLS = [
   "/",
-  "/manifest.webmanifest?pwa=2",
-  "/pwa-192x192.png?pwa=2",
-  "/pwa-512x512.png?pwa=2",
-  "/pwa-maskable-512x512.png?pwa=2",
-  "/apple-touch-icon.png?pwa=2",
-  "/favicon.png?pwa=2",
-  "/assets/aistudio/5805236024328786275_121_0f454b24.jpg",
+  "/manifest.webmanifest?pwa=3",
+  "/pwa-192x192.png?pwa=3",
+  "/pwa-512x512.png?pwa=3",
+  "/pwa-maskable-512x512.png?pwa=3",
+  "/apple-touch-icon.png?pwa=3",
+  "/favicon.png?pwa=3",
+  "/assets/aistudio/5810063434425504094_120_6cb7dc45.jpg",
 ];
 
 function isDevOrDynamicModuleRequest(url) {

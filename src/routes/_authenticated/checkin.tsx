@@ -15,7 +15,7 @@ import {
   deleteAttendance,
   myDayRecordingsQuery,
   recordAttendance,
-  studentsQuery,
+  sharedStudentsQuery,
   teacherEntryQuery,
 } from "@/lib/data";
 import { getActiveMosqueId, useActiveMosqueId } from "@/lib/mosque-context";
@@ -23,10 +23,13 @@ import { getActiveMosqueId, useActiveMosqueId } from "@/lib/mosque-context";
 export const Route = createFileRoute("/_authenticated/checkin")({
   head: () => ({
     meta: [
-      { title: "تسجيل الحضور بالصوت — رجال الفجر" },
-      { name: "description", content: "يقول الطالب اسمه وكنيته ليُسجَّل حضوره في رجال الفجر." },
-      { property: "og:title", content: "تسجيل الحضور بالصوت — رجال الفجر" },
-      { property: "og:description", content: "يقول الطالب اسمه وكنيته ليُسجَّل حضوره في رجال الفجر." },
+      { title: "تسجيل الحضور بالصوت — فرسان الفجر" },
+      { name: "description", content: "يقول الطالب اسمه وكنيته ليُسجَّل حضوره في فرسان الفجر." },
+      { property: "og:title", content: "تسجيل الحضور بالصوت — فرسان الفجر" },
+      {
+        property: "og:description",
+        content: "يقول الطالب اسمه وكنيته ليُسجَّل حضوره في فرسان الفجر.",
+      },
       { property: "og:type", content: "website" },
       { name: "twitter:card", content: "summary_large_image" },
     ],
@@ -39,7 +42,7 @@ export const Route = createFileRoute("/_authenticated/checkin")({
     } else {
       void context.queryClient.prefetchQuery(teacherEntryQuery(mId));
     }
-    void context.queryClient.prefetchQuery(studentsQuery(mId));
+    void context.queryClient.prefetchQuery(sharedStudentsQuery(mId));
   },
   component: CheckIn,
 });
@@ -64,7 +67,7 @@ function CheckIn() {
   } = Route.useRouteContext();
   const activeMosqueId = useActiveMosqueId() ?? contextMosqueId;
   const studentsResult = useQuery({
-    ...studentsQuery(activeMosqueId),
+    ...sharedStudentsQuery(activeMosqueId),
     enabled: Boolean(activeMosqueId),
   });
   const entrySetting = useQuery({
@@ -125,6 +128,7 @@ function CheckIn() {
           ) : (
             <VoiceNamePicker
               students={students}
+              currentMosqueId={activeMosqueId}
               onConfirm={async (s) => {
                 try {
                   const date = localDateKey();
@@ -143,6 +147,7 @@ function CheckIn() {
                   const res = await addStudentAndRecordAttendance(qc, name, date);
                   // students, attendance & my-day-recordings were optimistically updated in cache
                   void qc.invalidateQueries({ queryKey: ["students"], refetchType: "none" });
+                  void qc.invalidateQueries({ queryKey: ["shared-students"], refetchType: "none" });
                   void qc.invalidateQueries({ queryKey: ["attendance"], refetchType: "none" });
                   void qc.invalidateQueries({
                     queryKey: ["my-day-recordings"],
@@ -286,7 +291,12 @@ function TeacherTodayList({
               <span className="grid size-7 shrink-0 place-items-center rounded-full bg-primary/15 text-xs font-bold text-primary tabular-nums">
                 {data.length - i}
               </span>
-              <span className="min-w-0 flex-1 truncate">{r.studentName}</span>
+              <span className="min-w-0 flex-1 truncate">
+                {r.studentName}
+                {r.homeMosqueId && r.homeMosqueId !== mosqueId && r.homeMosqueName ? (
+                  <span className="ms-1.5 text-xs text-muted-foreground">({r.homeMosqueName})</span>
+                ) : null}
+              </span>
               <span className="text-xs text-muted-foreground tabular-nums" dir="ltr">
                 {new Date(r.recordedAt).toLocaleTimeString("en-GB", {
                   hour: "2-digit",
@@ -355,7 +365,7 @@ function TodayList({ date, mosqueId }: { date: string; mosqueId: string }) {
         <div className="mt-4 h-24 animate-pulse rounded-2xl bg-secondary/40" />
       ) : data.length === 0 ? (
         <p className="mt-4 text-center text-muted-foreground">
-          لم يُسجَّل أحد بعد. كن أول رجال الفجر اليوم 🌅
+          لم يُسجَّل أحد بعد. كن أول فرسان الفجر اليوم 🌅
         </p>
       ) : (
         <ul className="mt-4 grid gap-2 sm:grid-cols-2">
@@ -367,7 +377,14 @@ function TodayList({ date, mosqueId }: { date: string; mosqueId: string }) {
               <span className="grid size-7 shrink-0 place-items-center rounded-full bg-primary/15 text-xs font-bold text-primary tabular-nums">
                 {data.length - i}
               </span>
-              <span className="min-w-0 flex-1 truncate">{r.full_name}</span>
+              <span className="min-w-0 flex-1 truncate">
+                {r.full_name}
+                {r.home_mosque_id && r.home_mosque_id !== mosqueId && r.home_mosque_name ? (
+                  <span className="ms-1.5 text-xs text-muted-foreground">
+                    ({r.home_mosque_name})
+                  </span>
+                ) : null}
+              </span>
               <span className="text-xs text-muted-foreground tabular-nums" dir="ltr">
                 {new Date(r.created_at).toLocaleTimeString("en-GB", {
                   hour: "2-digit",

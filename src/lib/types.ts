@@ -22,6 +22,8 @@ export type MosqueDayAttendanceItem = {
   studentName: string;
   recordedByName: string;
   createdAt: string;
+  homeMosqueId?: string;
+  homeMosqueName?: string;
 };
 
 export type MosqueOverviewItem = {
@@ -45,12 +47,22 @@ export type PlatformOverviewResponse = {
   mosques: MosqueOverviewItem[];
 };
 
-export type Student = { id: string; full_name: string; created_at: string };
+export type Student = {
+  id: string;
+  full_name: string;
+  created_at: string;
+  homeMosqueId?: string;
+  homeMosqueName?: string;
+};
 export type AttendanceRow = {
   id: string;
   student_id: string;
   attended_on: string;
   created_at: string;
+  home_mosque_id?: string;
+  home_mosque_name?: string;
+  recorded_mosque_id?: string;
+  recorded_mosque_name?: string;
 };
 
 export type StaffRole = "admin" | "teacher";
@@ -92,4 +104,6 @@ export type StaffRecordingItem = {
   studentName: string;
   attendedOn: string;
   recordedAt: string;
+  homeMosqueId?: string;
+  homeMosqueName?: string;
 };

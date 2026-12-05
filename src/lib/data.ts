@@ -26,6 +26,7 @@ import {
   fetchDayAttendanceFirestore,
   fetchMosqueSettingsFirestore,
   fetchPublicMosqueResultsFirestore,
+  fetchSharedStudentsFirestore,
   fetchStudentAttendanceFirestore,
   fetchStudentsFirestore,
   getPlatformOverviewForDateFirestore,
@@ -280,6 +281,15 @@ export const studentsQuery = (mosqueIdOverride?: string | null) => {
   });
 };
 
+export const sharedStudentsQuery = (mosqueIdOverride?: string | null) => {
+  const mosqueId = resolveClientMosqueId(mosqueIdOverride);
+  return queryOptions({
+    queryKey: ["shared-students"],
+    queryFn: (): Promise<Student[]> => fetchSharedStudentsFirestore(mosqueId),
+    staleTime: 180_000,
+  });
+};
+
 export const dayAttendanceQuery = (date: string, mosqueIdOverride?: string | null) => {
   const mosqueId = resolveClientMosqueId(mosqueIdOverride);
   return queryOptions({
@@ -458,6 +468,7 @@ export async function importAttendanceExcelApi(
   const res = await importAttendanceExcelFirestore(mosqueId, entries);
   await Promise.all([
     qc.invalidateQueries({ queryKey: ["students"] }),
+    qc.invalidateQueries({ queryKey: ["shared-students"] }),
     qc.invalidateQueries({ queryKey: ["attendance"] }),
     qc.invalidateQueries({ queryKey: ["student-attendance"] }),
     qc.invalidateQueries({ queryKey: ["my-day-recordings"] }),

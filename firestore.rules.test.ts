@@ -50,6 +50,7 @@ test("blocks privilege escalation and ghost fields across all multi-mosque entit
     "isValidLoginAlias",
     "isValidStudent",
     "isValidAttendance",
+    "isValidGlobalAttendance",
     "isValidPublicResults",
     "isValidAssistantChat",
   ]) {
@@ -171,13 +172,29 @@ test("protects per-mosque public_results and assistant_chats against unauthorize
   assert.ok(rules.includes("allow list: if false;"));
 });
 
-test("allows verified mosque staff to list students inside their mosque without unfiltered blockers", () => {
+test("allows verified staff across mosques to read shared student directories without unfiltered blockers", () => {
   const studentsBlock =
     rules.match(/match \/students\/\{studentId\} \{[\s\S]*?\n {6}\}/)?.[0] ?? "";
   assert.ok(
-    studentsBlock.includes("allow list: if isValidId(mosqueId) && isMosqueStaff(mosqueId);"),
+    studentsBlock.includes(
+      "allow get: if isValidId(mosqueId) && isValidId(studentId) && isAnyStaff();",
+    ),
   );
+  assert.ok(studentsBlock.includes("allow list: if isValidId(mosqueId) && isAnyStaff();"));
   assert.ok(!studentsBlock.includes("existing().full_name"));
+
+  const globalAttBlock =
+    rules.match(/match \/global_attendance\/\{attendanceId\} \{[\s\S]*?\n {4}\}/)?.[0] ?? "";
+  assert.ok(globalAttBlock.includes("allow get: if isValidId(attendanceId) && isAnyStaff();"));
+  assert.ok(globalAttBlock.includes("allow update: if false;"));
+  assert.ok(
+    globalAttBlock.includes("studentExistsAfter(incoming().home_mosque_id, incoming().student_id)"),
+  );
+  assert.ok(
+    globalAttBlock.includes(
+      "attendanceId == (incoming().attended_on + '_' + incoming().student_id)",
+    ),
+  );
 });
 
 test("keeps firebase-blueprint.json multi-mosque collections aligned with firestore.rules", () => {
@@ -192,6 +209,7 @@ test("keeps firebase-blueprint.json multi-mosque collections aligned with firest
     "/app_settings/{settingId}",
     "/assistant_chats/{chatKey}",
     "/login_aliases/{aliasId}",
+    "/global_attendance/{attendanceId}",
   ]) {
     assert.ok(paths.includes(expected), `missing blueprint path ${expected}`);
   }
@@ -199,6 +217,7 @@ test("keeps firebase-blueprint.json multi-mosque collections aligned with firest
     "Mosque",
     "MosqueStudent",
     "MosqueAttendance",
+    "GlobalAttendance",
     "MosquePublicResults",
     "StaffAccount",
     "StaffProfile",

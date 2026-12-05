@@ -1,6 +1,6 @@
 import { createFileRoute, Link, redirect, useNavigate } from "@tanstack/react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import { useMemo, useRef, useState, type ChangeEvent, type FormEvent } from "react";
 import {
   Building2,
   CalendarDays,
@@ -13,6 +13,7 @@ import {
   Loader2,
   Pencil,
   Plus,
+  Search,
   ShieldCheck,
   Trash2,
   UserCog,
@@ -43,7 +44,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { formatDateLong, localDateKey } from "@/lib/arabic";
+import { formatDateLong, localDateKey, normalizeName } from "@/lib/arabic";
 import {
   createMosqueApi,
   deleteMosqueApi,
@@ -53,7 +54,11 @@ import {
   updateMosqueApi,
 } from "@/lib/data";
 import { downloadMultiMosqueAttendanceExcel } from "@/lib/export-excel";
-import { MOSQUE_LIMITS, validateMosqueInput } from "@/lib/firebase/domain";
+import {
+  formatAttendanceRecorderLabel,
+  MOSQUE_LIMITS,
+  validateMosqueInput,
+} from "@/lib/firebase/domain";
 import { setActiveMosqueId } from "@/lib/mosque-context";
 import type { MosqueOverviewItem } from "@/lib/types";
 
@@ -148,6 +153,10 @@ function PrimaryAdminOverviewPage() {
   const [expandedAttendanceIds, setExpandedAttendanceIds] = useState<Record<string, boolean>>({});
   const [exportingDb, setExportingDb] = useState(false);
 
+  // All-mosques today attendance modal + search
+  const [todayAttendanceModalOpen, setTodayAttendanceModalOpen] = useState(false);
+  const [attendanceSearch, setAttendanceSearch] = useState("");
+
   // Multi-mosque attendance Excel export
   const [exportExcelModalOpen, setExportExcelModalOpen] = useState(false);
   const [excelStartDate, setExcelStartDate] = useState(() => {
@@ -205,6 +214,31 @@ function PrimaryAdminOverviewPage() {
 
   const overviewQuery = useQuery(platformOverviewQuery(selectedDate));
   const overview = overviewQuery.data;
+
+  const allDateAttendance = useMemo(() => {
+    if (!overview?.mosques.length) return [];
+    return overview.mosques
+      .flatMap((item) =>
+        item.attendanceOnDate.map((att) => ({
+          ...att,
+          recordedMosqueId: item.mosque.id,
+          recordedMosqueName: item.mosque.name,
+        })),
+      )
+      .sort(
+        (a, b) =>
+          b.createdAt.localeCompare(a.createdAt) ||
+          a.studentName.localeCompare(b.studentName, "ar"),
+      );
+  }, [overview]);
+
+  const normalizedAttendanceQuery = normalizeName(attendanceSearch);
+  const filteredDateAttendance = useMemo(() => {
+    if (!normalizedAttendanceQuery) return allDateAttendance;
+    return allDateAttendance.filter((row) =>
+      normalizeName(row.studentName).includes(normalizedAttendanceQuery),
+    );
+  }, [allDateAttendance, normalizedAttendanceQuery]);
 
   const handleAddLogoChange = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -539,12 +573,22 @@ function PrimaryAdminOverviewPage() {
                 {overview.totals.subAdminsCount}
               </p>
             </div>
-            <div className="col-span-2 rounded-2xl border border-primary/35 bg-primary/10 px-3 py-3 text-center sm:col-span-1">
-              <p className="text-xs text-primary">حضور اليوم</p>
+            <button
+              type="button"
+              onClick={() => {
+                setAttendanceSearch("");
+                setTodayAttendanceModalOpen(true);
+              }}
+              aria-label="عرض جميع طلاب حضور اليوم والمسجد الذي سجل فيه كل طالب"
+              className="col-span-2 cursor-pointer rounded-2xl border border-primary/35 bg-primary/10 px-3 py-3 text-center transition-colors hover:border-primary/65 hover:bg-primary/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary sm:col-span-1"
+            >
+              <p className="text-xs font-medium text-primary underline decoration-primary/45 underline-offset-4">
+                حضور اليوم
+              </p>
               <p className="mt-1 text-2xl font-bold text-primary tabular-nums">
                 {overview.totals.attendanceOnDateCount}
               </p>
-            </div>
+            </button>
           </div>
         )}
       </section>
@@ -719,6 +763,13 @@ function PrimaryAdminOverviewPage() {
                               </span>
                               <span className="truncate font-medium text-foreground">
                                 {att.studentName}
+                                {att.homeMosqueId &&
+                                att.homeMosqueId !== m.id &&
+                                att.homeMosqueName ? (
+                                  <span className="ms-1.5 text-xs font-normal text-muted-foreground">
+                                    ({att.homeMosqueName})
+                                  </span>
+                                ) : null}
                               </span>
                             </span>
                             <span className="shrink-0 text-xs text-muted-foreground">
@@ -981,6 +1032,119 @@ function PrimaryAdminOverviewPage() {
               onClick={() => setExportExcelModalOpen(false)}
             >
               إلغاء
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      {/* All-Mosques Day Attendance Dialog */}
+      <Dialog
+        open={todayAttendanceModalOpen}
+        onOpenChange={(open) => {
+          setTodayAttendanceModalOpen(open);
+          if (!open) setAttendanceSearch("");
+        }}
+      >
+        <DialogContent dir="rtl" className="rounded-[2rem] border-border surface sm:max-w-2xl">
+          <DialogHeader className="pe-8 text-right sm:text-right">
+            <DialogTitle className="font-display flex items-center gap-2 text-2xl text-gradient-gold">
+              <CalendarDays className="size-6 text-primary" /> حضور اليوم — جميع المساجد
+            </DialogTitle>
+            <DialogDescription>
+              {formatDateLong(selectedDate)} · جميع الطلاب المسجلين والمسجد الذي سجل فيه كل طالب
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="relative min-w-0 flex-1">
+                <Search className="pointer-events-none absolute top-1/2 right-3 size-4 -translate-y-1/2 text-muted-foreground" />
+                <Input
+                  id="overview-attendance-student-search"
+                  type="search"
+                  value={attendanceSearch}
+                  onChange={(e) => setAttendanceSearch(e.target.value)}
+                  placeholder="ابحث عن اسم طالب..."
+                  aria-label="ابحث عن اسم طالب"
+                  className="h-11 rounded-xl bg-background/45 pr-9 pl-9"
+                />
+                {attendanceSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setAttendanceSearch("")}
+                    aria-label="مسح البحث"
+                    className="absolute top-1/2 left-2.5 -translate-y-1/2 cursor-pointer rounded-md p-1 text-muted-foreground hover:text-foreground"
+                  >
+                    <X className="size-4" />
+                  </button>
+                )}
+              </div>
+              <span className="shrink-0 rounded-full bg-gradient-gold px-3.5 py-1 text-sm font-bold text-primary-foreground tabular-nums">
+                {normalizedAttendanceQuery
+                  ? `${filteredDateAttendance.length} / ${allDateAttendance.length}`
+                  : `${allDateAttendance.length} طالب`}
+              </span>
+            </div>
+
+            {allDateAttendance.length === 0 ? (
+              <p className="rounded-2xl border border-border bg-background/30 py-8 text-center text-sm text-muted-foreground">
+                لا يوجد حضور مسجّل في هذا اليوم.
+              </p>
+            ) : filteredDateAttendance.length === 0 ? (
+              <p className="rounded-2xl border border-border bg-background/30 py-8 text-center text-sm text-muted-foreground">
+                لا توجد نتائج مطابقة للبحث «{attendanceSearch.trim()}»
+              </p>
+            ) : (
+              <ul className="max-h-[55dvh] divide-y divide-border/70 overflow-y-auto rounded-2xl border border-border bg-background/30 px-4">
+                {filteredDateAttendance.map((row, idx) => {
+                  const recorderName = formatAttendanceRecorderLabel(row.recordedByName);
+                  const isCrossMosque =
+                    row.homeMosqueId &&
+                    row.homeMosqueId !== row.recordedMosqueId &&
+                    row.homeMosqueName;
+                  return (
+                    <li
+                      key={`${row.recordedMosqueId}-${row.id}`}
+                      className="flex flex-wrap items-center justify-between gap-2 py-3 text-sm"
+                    >
+                      <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                        <span className="mt-0.5 w-6 shrink-0 text-xs text-muted-foreground tabular-nums">
+                          {idx + 1}
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate font-medium text-foreground">{row.studentName}</p>
+                          <p className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
+                            <span>سجّله: {recorderName}</span>
+                            {isCrossMosque ? <span>· منتسب إلى: {row.homeMosqueName}</span> : null}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-2">
+                        <span className="inline-flex items-center gap-1.5 rounded-xl border border-primary/35 bg-primary/10 px-2.5 py-1 text-xs font-medium text-primary">
+                          <Building2 className="size-3.5 shrink-0" />
+                          {row.recordedMosqueName}
+                        </span>
+                        <span className="text-xs text-muted-foreground tabular-nums" dir="ltr">
+                          {new Date(row.createdAt).toLocaleTimeString("en-GB", {
+                            hour: "2-digit",
+                            minute: "2-digit",
+                          })}
+                        </span>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+
+          <DialogFooter className="gap-2 sm:justify-start">
+            <Button
+              type="button"
+              variant="glass"
+              onClick={() => setTodayAttendanceModalOpen(false)}
+            >
+              إغلاق
             </Button>
           </DialogFooter>
         </DialogContent>

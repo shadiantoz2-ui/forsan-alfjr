@@ -107,36 +107,36 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
     meta: [
       { charSet: "utf-8" },
       { name: "viewport", content: "width=device-width, initial-scale=1" },
-      { title: "رجال الفجر — تسجيل الحضور" },
-      { name: "description", content: "تسجيل حضور طلاب رجال الفجر بالصوت" },
-      { property: "og:title", content: "رجال الفجر — تسجيل الحضور" },
-      { property: "og:description", content: "تسجيل حضور طلاب رجال الفجر بالصوت" },
+      { title: "فرسان الفجر — تسجيل الحضور" },
+      { name: "description", content: "تسجيل حضور طلاب فرسان الفجر بالصوت" },
+      { property: "og:title", content: "فرسان الفجر — تسجيل الحضور" },
+      { property: "og:description", content: "تسجيل حضور طلاب فرسان الفجر بالصوت" },
       { property: "og:type", content: "website" },
       { name: "twitter:card", content: "summary_large_image" },
       { name: "theme-color", content: "#071b33" },
       { name: "mobile-web-app-capable", content: "yes" },
       { name: "apple-mobile-web-app-capable", content: "yes" },
       { name: "apple-mobile-web-app-status-bar-style", content: "black-translucent" },
-      { name: "apple-mobile-web-app-title", content: "رجال الفجر" },
+      { name: "apple-mobile-web-app-title", content: "فرسان الفجر" },
     ],
     links: [
       {
         rel: "stylesheet",
         href: appCss,
       },
-      { rel: "manifest", href: "/manifest.webmanifest?pwa=2" },
-      { rel: "apple-touch-icon", sizes: "180x180", href: "/apple-touch-icon.png?pwa=2" },
+      { rel: "manifest", href: "/manifest.webmanifest?pwa=3" },
+      { rel: "apple-touch-icon", sizes: "180x180", href: "/apple-touch-icon.png?pwa=3" },
       {
         rel: "icon",
         type: "image/png",
         sizes: "192x192",
-        href: "/pwa-192x192.png?pwa=2",
+        href: "/pwa-192x192.png?pwa=3",
       },
       {
         rel: "icon",
         type: "image/png",
         sizes: "64x64",
-        href: "/favicon.png?pwa=2",
+        href: "/favicon.png?pwa=3",
       },
       { rel: "preconnect", href: "https://fonts.googleapis.com" },
       { rel: "preconnect", href: "https://fonts.gstatic.com", crossOrigin: "anonymous" },
@@ -188,7 +188,9 @@ function RootComponent() {
         .keys()
         .then((keys) =>
           Promise.all(
-            keys.filter((k) => k.startsWith("rijal-alfajr-")).map((k) => caches.delete(k)),
+            keys
+              .filter((k) => k.startsWith("rijal-alfajr-") || k.startsWith("forsan-alfajr-"))
+              .map((k) => caches.delete(k)),
           ),
         )
         .catch(() => {});

@@ -89,6 +89,10 @@ service cloud.firestore {
       return isMosqueAdmin(mosqueId) || isMosqueTeacher(mosqueId);
     }
 
+    function isAnyStaff() {
+      return isSignedInUser() && hasStaffProfile(request.auth.uid);
+    }
+
     function mosqueExists(mosqueId) {
       return isValidId(mosqueId)
         && exists(/databases/$(database)/documents/mosques/$(mosqueId));
@@ -318,6 +322,44 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidGlobalAttendance(data) {
+      return data.keys().hasAll([
+          'student_id',
+          'home_mosque_id',
+          'recorded_mosque_id',
+          'student_name',
+          'attended_on',
+          'recorded_by_uid',
+          'recorded_by_name',
+          'recorded_by_email',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'student_id',
+          'home_mosque_id',
+          'recorded_mosque_id',
+          'home_mosque_name',
+          'recorded_mosque_name',
+          'student_name',
+          'attended_on',
+          'recorded_by_uid',
+          'recorded_by_name',
+          'recorded_by_email',
+          'createdAt'
+        ])
+        && isValidId(data.student_id)
+        && isValidId(data.home_mosque_id)
+        && isValidId(data.recorded_mosque_id)
+        && (!('home_mosque_name' in data) || (data.home_mosque_name is string && data.home_mosque_name.size() <= 80))
+        && (!('recorded_mosque_name' in data) || (data.recorded_mosque_name is string && data.recorded_mosque_name.size() <= 80))
+        && data.student_name is string && data.student_name.size() >= 2 && data.student_name.size() <= 120
+        && data.attended_on is string && data.attended_on.size() == 10 && data.attended_on.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.recorded_by_uid is string && data.recorded_by_uid == request.auth.uid && data.recorded_by_uid.size() >= 1 && data.recorded_by_uid.size() <= 128
+        && data.recorded_by_name is string && data.recorded_by_name.size() >= 1 && data.recorded_by_name.size() <= 80
+        && data.recorded_by_email is string && data.recorded_by_email.size() >= 3 && data.recorded_by_email.size() <= 150
+        && data.createdAt is timestamp;
+    }
+
     function isValidPublicResults(data, mosqueId) {
       return data.keys().hasAll(['mosqueId', 'results_public', 'rows', 'updatedAt', 'updatedByUid'])
         && data.keys().hasOnly(['mosqueId', 'results_public', 'rows', 'updatedAt', 'updatedByUid'])
@@ -489,10 +531,10 @@ service cloud.firestore {
         );
       allow delete: if isValidId(mosqueId) && isPrimaryAdmin();
 
-      // Isolated per-mosque students collection
+      // Per-mosque students collection (readable by any verified staff for shared cross-mosque check-in; mutations stay scoped to mosqueId)
       match /students/{studentId} {
-        allow get: if isValidId(mosqueId) && isValidId(studentId) && isMosqueStaff(mosqueId);
-        allow list: if isValidId(mosqueId) && isMosqueStaff(mosqueId);
+        allow get: if isValidId(mosqueId) && isValidId(studentId) && isAnyStaff();
+        allow list: if isValidId(mosqueId) && isAnyStaff();
         allow create: if isValidId(mosqueId)
           && isValidId(studentId)
           && isValidStudent(incoming(), mosqueId)
@@ -745,6 +787,48 @@ service cloud.firestore {
         && (
           isPrimaryAdmin()
           || (existing().user_id == request.auth.uid && isMosqueAdmin(existing().mosque_id))
+        );
+    }
+
+    // Shared cross-mosque daily attendance: deterministic ID (${attended_on}_${student_id}), immutable once recorded.
+    match /global_attendance/{attendanceId} {
+      allow get: if isValidId(attendanceId) && isAnyStaff();
+      allow list: if isSignedInUser() && (
+        isPrimaryAdmin()
+        || (
+          hasStaffProfile(request.auth.uid)
+          && getStaffProfile(request.auth.uid).role == 'admin'
+          && getStaffProfile(request.auth.uid).mosqueId is string
+          && (
+            existing().home_mosque_id == getStaffProfile(request.auth.uid).mosqueId
+            || existing().recorded_mosque_id == getStaffProfile(request.auth.uid).mosqueId
+          )
+        )
+        || (
+          hasStaffProfile(request.auth.uid)
+          && getStaffProfile(request.auth.uid).role == 'teacher'
+          && existing().recorded_by_uid == request.auth.uid
+        )
+      );
+      allow create: if isValidId(attendanceId)
+        && isValidGlobalAttendance(incoming())
+        && incoming().createdAt == request.time
+        && attendanceId == (incoming().attended_on + '_' + incoming().student_id)
+        && studentExistsAfter(incoming().home_mosque_id, incoming().student_id)
+        && (
+          isMosqueAdmin(incoming().recorded_mosque_id)
+          || (isMosqueTeacher(incoming().recorded_mosque_id) && isTeacherEntryOpen(incoming().recorded_mosque_id))
+        );
+      allow update: if false;
+      allow delete: if isValidId(attendanceId)
+        && (
+          isMosqueAdmin(existing().recorded_mosque_id)
+          || isMosqueAdmin(existing().home_mosque_id)
+          || (
+            isMosqueTeacher(existing().recorded_mosque_id)
+            && isTeacherEntryOpen(existing().recorded_mosque_id)
+            && existing().recorded_by_uid == request.auth.uid
+          )
         );
     }
   }

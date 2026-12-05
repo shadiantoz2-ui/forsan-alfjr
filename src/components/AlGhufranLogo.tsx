@@ -59,7 +59,7 @@ function detectBackdrop(img: HTMLImageElement): Backdrop {
 
 /** The original black-backdrop artwork → its transparent gold version, made for the navy theme. */
 const LEGACY_LOGO = "5803424054936015492_119_8c006c06.jpg";
-const GOLD_LOGO = "/assets/rijal-alfajr-logo-gold.webp";
+const GOLD_LOGO = "/assets/aistudio/5810063434425504094_120_6cb7dc45.jpg";
 
 function upgradeLegacyLogo(src: string | null): string | null {
   return src && src.split("?")[0]!.endsWith(LEGACY_LOGO) ? GOLD_LOGO : src;

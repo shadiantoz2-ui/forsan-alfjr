@@ -2,10 +2,11 @@
 
 ## 1. Data Invariants
 
-1. **Multi-Mosque Isolation & Hierarchy**:
-   - Every mosque has an isolated data space under `/mosques/{mosqueId}` (`students`, `attendance`, `public_results`).
+1. **Multi-Mosque Affiliation, Shared Check-In & Isolation**:
+   - Every mosque manages its own student roster under `/mosques/{mosqueId}/students` and settings/public leaderboard under `/mosques/{mosqueId}`.
    - Only the **Primary Admin** (`isPrimaryAdmin == true` in `staff_profiles/{uid}`) can create, rename/update logo, or delete `/mosques/{mosqueId}`, and can access cross-mosque overviews and staff/student/attendance across all mosques.
-   - **Mosque Admins** and **Teachers** are strictly bound to a single `mosqueId` in `staff_profiles/{uid}`. Cross-mosque reads or writes are denied (`PERMISSION_DENIED`).
+   - **Mosque Admins** and **Teachers** are bound to a single `mosqueId` in `staff_profiles/{uid}` for student roster mutations, staff administration, and recording attendance on behalf of their assigned mosque. Verified staff (`isAnyStaff()`) may read `/mosques/{mosqueId}/students` so a student enrolled at one mosque can check in at any participating mosque, while student `create`/`update`/`delete` remain strictly restricted to `isMosqueStaff(mosqueId)` / `isMosqueAdmin(mosqueId)`.
+   - **Global Daily Attendance Deduplication (`/global_attendance/{attendanceId}`)**: Daily attendance uses deterministic ID `${attended_on}_${student_id}` with `allow update: if false;`, guaranteeing at the database level that a student can check in at any mosque (`recorded_mosque_id`), receive attendance credit for their home mosque (`home_mosque_id`), and never duplicate attendance on the same day across mosques.
    - **Mosque Admins (Sub-Admins)** can manage staff creation within their own `mosqueId` only, edit or delete **teacher** accounts (`role == 'teacher'`) inside their `mosqueId` (including updating name, username, and password credentials), manage students/attendance within their `mosqueId`, and toggle `resultsPublic` and `teacherEntryEnabled` on their own `/mosques/{mosqueId}` doc (cannot modify `name`, `slug`, `logoUrl`, and cannot edit, demote, or delete other sub-admins or promote teachers to admin).
    - **Primary Admin** can edit any non-primary teacher or sub-admin (name, username, password, role) across mosques and delete any non-primary teacher or sub-admin completely across `staff_accounts`, `staff_profiles`, `login_aliases`, and `assistant_chats`.
 2. **Identity & Privilege Escalation Prevention**:
@@ -15,12 +16,12 @@
    - A mosque admin can NEVER create a staff account with `isPrimaryAdmin == true` or for a different `mosqueId`, nor modify/delete the primary admin, other sub-admins, or themselves.
    - `staff_accounts` contains PII (`email`); teachers can only `get` their own email-keyed account and can never `list` `staff_accounts`.
 3. **Relational & Referential Integrity + Teacher Entry Lock**:
-   - Creating an attendance record `/mosques/{mosqueId}/attendance/{id}` requires `studentExistsAfter(mosqueId, student_id)` (`exists` or `existsAfter` in the same atomic batch), `attended_on + '_' + student_id == id`, `recorded_by_uid == request.auth.uid`, and `mosqueId` match.
-   - Teachers can only create students or attendance inside their mosque when `get(/mosques/{mosqueId}).data.teacherEntryEnabled == true`, and can delete only attendance records they recorded while teacher entry is open. Admins bypass this lock.
-   - Attendance records are immutable (`allow update: if false`). Mosque Admin or Primary Admin can delete students or any attendance record in the mosque.
+   - Creating an attendance record `/global_attendance/{id}` requires `studentExistsAfter(home_mosque_id, student_id)` (`exists` or `existsAfter` in the same atomic batch), `attended_on + '_' + student_id == id`, `recorded_by_uid == request.auth.uid`, and staff authorization on `recorded_mosque_id`.
+   - Teachers can only create students inside their mosque or record `/global_attendance` for their mosque when `get(/mosques/{mosqueId}).data.teacherEntryEnabled == true`, and can delete only attendance records they recorded while teacher entry is open. Admins bypass this lock.
+   - Attendance records are immutable (`allow update: if false`). Mosque Admin (of `home_mosque_id` or `recorded_mosque_id`) or Primary Admin can delete attendance records.
 4. **List Query Enforcement**:
-   - Teachers can only `list` `/mosques/{mosqueId}/attendance` where `resource.data.recorded_by_uid == request.auth.uid`.
-   - Admins of `mosqueId` and Primary Admin can `list` students and attendance for `mosqueId`.
+   - Teachers can only `list` `/global_attendance` where `resource.data.recorded_by_uid == request.auth.uid`.
+   - Admins of `mosqueId` can `list` `/global_attendance` scoped by `home_mosque_id == mosqueId` or `recorded_mosque_id == mosqueId`.
    - `/mosques` is publicly readable (`get`, `list`) for the public directory; `/mosques/{mosqueId}/public_results/latest` allows `get` only when `results_public == true` or `isMosqueStaff(mosqueId)` and denies `list`.
 5. **Temporal & Payload Integrity**:
    - All `createdAt` and `updatedAt` fields must equal `request.time`.
