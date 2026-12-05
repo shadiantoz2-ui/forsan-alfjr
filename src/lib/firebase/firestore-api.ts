@@ -17,7 +17,7 @@ import {
   writeBatch,
 } from "firebase/firestore";
 import firebaseConfig from "../../../firebase-applet-config.json";
-import { ApiError } from "@/lib/api-client";
+import { ApiError, apiJson } from "@/lib/api-client";
 import { auth, db, handleFirestoreError, OperationType } from "./client";
 import {
   clearAuthSessionMetaCache,
@@ -619,6 +619,11 @@ export async function deleteMosqueFirestore(mosqueId: string): Promise<void> {
     }
     await runWithRetry(() => deleteDoc(doc(db, "mosques", mosqueId)));
     clearAuthSessionMetaCache();
+    try {
+      await apiJson(`/api/mosques?id=${encodeURIComponent(mosqueId)}`, { method: "DELETE" });
+    } catch {
+      /* ignore */
+    }
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, path);
   }
@@ -1614,6 +1619,11 @@ export async function deleteStaffAccountFirestore(accountId: string): Promise<vo
       }
       await runWithRetry(() => batch.commit());
     }
+    try {
+      await apiJson(`/api/staff?id=${encodeURIComponent(accountId)}`, { method: "DELETE" });
+    } catch {
+      /* ignore */
+    }
   } catch (err) {
     if (
       err instanceof ApiError ||
@@ -2336,6 +2346,14 @@ export async function deleteStudentFirestore(mosqueId: string, id: string): Prom
     }
     await runWithRetry(() => deleteDoc(doc(db, "mosques", mosqueId, "students", id)));
     await syncPublicResultsForMosque(mosqueId);
+    try {
+      await apiJson(`/api/students`, {
+        method: "DELETE",
+        body: JSON.stringify({ id, mosqueId }),
+      });
+    } catch {
+      /* ignore */
+    }
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, path);
   }
@@ -3176,6 +3194,14 @@ export async function deleteAttendanceFirestore(
 
     if (deletedGlobal) {
       await deleteDoc(legacyRef).catch(() => {});
+    }
+    try {
+      await apiJson(`/api/attendance`, {
+        method: "DELETE",
+        body: JSON.stringify({ id, mosqueId }),
+      });
+    } catch {
+      /* ignore */
     }
 
     if (qc) {
