@@ -142,6 +142,7 @@ function PrimaryAdminOverviewPage() {
     uid: currentUserUid,
     email: currentUserEmail,
     isPrimaryAdmin,
+    isBootstrapAdmin,
   } = Route.useRouteContext();
   const qc = useQueryClient();
   const navigate = useNavigate();
@@ -275,6 +276,10 @@ function PrimaryAdminOverviewPage() {
 
   const handleCreatePrimaryAdmin = async (e: FormEvent) => {
     e.preventDefault();
+    if (!isBootstrapAdmin) {
+      toast.error("إضافة مدراء أساسيين متاح للحساب الرئيسي فقط");
+      return;
+    }
     const check = validateStaffAccountInput({
       name: adminName,
       username: adminUsername.trim(),
@@ -683,29 +688,33 @@ function PrimaryAdminOverviewPage() {
               <ShieldCheck className="size-6 text-primary" /> المدراء الأساسيون
             </h2>
             <p className="mt-1 text-sm text-muted-foreground">
-              أضف مدراء أساسيين آخرين بصلاحية كاملة على جميع المساجد والحسابات.
+              {isBootstrapAdmin
+                ? "أضف مدراء أساسيين آخرين بصلاحية كاملة على جميع المساجد والحسابات."
+                : "قائمة حسابات المدراء الأساسيين (إضافة مدراء أساسيين متاح للحساب الرئيسي فقط)."}
             </p>
           </div>
-          <Button
-            type="button"
-            variant={addAdminOpen ? "glass" : "gold"}
-            size="sm"
-            onClick={() => setAddAdminOpen((v) => !v)}
-            className="h-10 gap-1.5 self-start rounded-xl px-4 sm:self-center"
-          >
-            {addAdminOpen ? (
-              <>
-                <X className="size-4" /> إغلاق النموذج
-              </>
-            ) : (
-              <>
-                <UserPlus className="size-4" /> إضافة مدير أساسي
-              </>
-            )}
-          </Button>
+          {isBootstrapAdmin && (
+            <Button
+              type="button"
+              variant={addAdminOpen ? "glass" : "gold"}
+              size="sm"
+              onClick={() => setAddAdminOpen((v) => !v)}
+              className="h-10 gap-1.5 self-start rounded-xl px-4 sm:self-center"
+            >
+              {addAdminOpen ? (
+                <>
+                  <X className="size-4" /> إغلاق النموذج
+                </>
+              ) : (
+                <>
+                  <UserPlus className="size-4" /> إضافة مدير أساسي
+                </>
+              )}
+            </Button>
+          )}
         </div>
 
-        {addAdminOpen && (
+        {isBootstrapAdmin && addAdminOpen && (
           <form
             onSubmit={handleCreatePrimaryAdmin}
             className="mt-5 grid gap-3 rounded-2xl border border-primary/20 bg-background/35 p-4 sm:grid-cols-3"

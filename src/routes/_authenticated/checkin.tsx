@@ -15,10 +15,12 @@ import {
   deleteAttendance,
   myDayRecordingsQuery,
   recordAttendance,
+  renameStudent,
   sharedStudentsQuery,
   teacherEntryQuery,
 } from "@/lib/data";
 import { getActiveMosqueId, useActiveMosqueId } from "@/lib/mosque-context";
+import type { Student } from "@/lib/types";
 
 export const Route = createFileRoute("/_authenticated/checkin")({
   head: () => ({
@@ -162,6 +164,62 @@ function CheckIn() {
                     refetchType: "inactive",
                   });
                   if (res.status === "invalid") throw new Error("invalid");
+                  return res;
+                } catch (err) {
+                  if (err instanceof ApiError && err.status === 403) {
+                    void qc.invalidateQueries({ queryKey: ["teacher-entry"] });
+                    toast.error(err.message);
+                  }
+                  throw err;
+                }
+              }}
+              onRename={async (student, newName) => {
+                const targetMosqueId = student.homeMosqueId ?? activeMosqueId;
+                if (
+                  !isPrimaryAdmin &&
+                  student.homeMosqueId &&
+                  activeMosqueId &&
+                  student.homeMosqueId !== activeMosqueId
+                ) {
+                  throw new ApiError(
+                    "يمكن تعديل أسماء طلاب هذا المسجد فقط؛ الطالب تابع لمسجد آخر",
+                    403,
+                  );
+                }
+                try {
+                  const res = await renameStudent(student.id, newName, targetMosqueId);
+                  if (res.status === "renamed") {
+                    const updatedName = res.full_name ?? newName;
+                    qc.setQueryData<Student[]>(["students", targetMosqueId], (old) =>
+                      old
+                        ?.map((item) =>
+                          item.id === student.id ? { ...item, full_name: updatedName } : item,
+                        )
+                        .sort((a, b) => a.full_name.localeCompare(b.full_name, "ar")),
+                    );
+                    qc.setQueryData<Student[]>(["shared-students"], (old) =>
+                      old
+                        ?.map((item) =>
+                          item.id === student.id ? { ...item, full_name: updatedName } : item,
+                        )
+                        .sort((a, b) => a.full_name.localeCompare(b.full_name, "ar")),
+                    );
+                    void qc.invalidateQueries({ queryKey: ["students"], refetchType: "none" });
+                    void qc.invalidateQueries({
+                      queryKey: ["shared-students"],
+                      refetchType: "none",
+                    });
+                    void qc.invalidateQueries({ queryKey: ["attendance"], refetchType: "none" });
+                    void qc.invalidateQueries({
+                      queryKey: ["public-results"],
+                      refetchType: "inactive",
+                    });
+                    void qc.invalidateQueries({
+                      queryKey: ["platform-overview"],
+                      refetchType: "inactive",
+                    });
+                    toast.success(`تم تعديل اسم الطالب إلى ${updatedName}`);
+                  }
                   return res;
                 } catch (err) {
                   if (err instanceof ApiError && err.status === 403) {

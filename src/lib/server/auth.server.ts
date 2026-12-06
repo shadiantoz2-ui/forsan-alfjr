@@ -4,8 +4,10 @@ import {
   isValidStaffEmail,
   normalizeEmail,
   STAFF_LIMITS,
+  validateMosqueInput,
   validateStaffAccountInput,
 } from "@/lib/firebase/domain";
+import { emailToLogin } from "@/lib/login";
 import type { StaffAccountView, StaffRole, StaffSessionUser } from "@/lib/types";
 import { isDatabaseConfigured } from "../../db/index.ts";
 import { attendance, mosques, staffAccounts } from "../../db/schema.ts";
@@ -280,30 +282,108 @@ export function verifySameOriginMutation(request: Request): boolean {
   return false;
 }
 
+export async function findLocalMosqueIdByHints(hints?: {
+  mosqueId?: string | null;
+  mosqueSlug?: string | null;
+  mosqueName?: string | null;
+}): Promise<string | null> {
+  const cleanId = hints?.mosqueId?.trim() || "";
+  const cleanSlug = hints?.mosqueSlug?.trim() || "";
+  const validatedName = hints?.mosqueName ? validateMosqueInput({ name: hints.mosqueName }) : null;
+  const cleanNormalizedName = validatedName?.ok ? validatedName.normalizedName : "";
+
+  if (!isDatabaseConfigured()) {
+    const mem = getMemoryStore();
+    if (cleanId && mem.mosques.has(cleanId)) return cleanId;
+    if (cleanSlug) {
+      for (const m of mem.mosques.values()) {
+        if (m.slug === cleanSlug) return m.id;
+      }
+    }
+    if (cleanNormalizedName) {
+      for (const m of mem.mosques.values()) {
+        if (m.normalizedName === cleanNormalizedName) return m.id;
+      }
+    }
+    return null;
+  }
+
+  const db = getDb();
+  if (cleanId) {
+    const byId = await db
+      .select({ id: mosques.id })
+      .from(mosques)
+      .where(eq(mosques.id, cleanId))
+      .limit(1);
+    if (byId[0]?.id) return byId[0].id;
+  }
+  if (cleanSlug) {
+    const bySlug = await db
+      .select({ id: mosques.id })
+      .from(mosques)
+      .where(eq(mosques.slug, cleanSlug))
+      .limit(1);
+    if (bySlug[0]?.id) return bySlug[0].id;
+  }
+  if (cleanNormalizedName) {
+    const byName = await db
+      .select({ id: mosques.id })
+      .from(mosques)
+      .where(eq(mosques.normalizedName, cleanNormalizedName))
+      .limit(1);
+    if (byName[0]?.id) return byName[0].id;
+  }
+  return null;
+}
+
 export async function mosqueExists(mosqueId: string): Promise<boolean> {
   if (!mosqueId) return false;
-  if (!isDatabaseConfigured()) {
-    return getMemoryStore().mosques.has(mosqueId);
-  }
-  const db = getDb();
-  const rows = await db
-    .select({ id: mosques.id })
-    .from(mosques)
-    .where(eq(mosques.id, mosqueId))
-    .limit(1);
-  return rows.length > 0;
+  return Boolean(await findLocalMosqueIdByHints({ mosqueId }));
 }
 
 export async function resolveScopedMosqueId(
   request: Request,
   session: StaffSessionUser,
   explicitBodyMosqueId?: string | null,
+  options?: {
+    mosqueSlug?: string | null;
+    mosqueName?: string | null;
+    allowFirestoreFallback?: boolean;
+  },
 ): Promise<{ ok: true; mosqueId: string } | { ok: false; status: number; error: string }> {
   const url = new URL(request.url);
   const queryMosqueId = url.searchParams.get("mosqueId")?.trim() || null;
   const headerMosqueId = request.headers.get("x-mosque-id")?.trim() || null;
   const bodyMosqueId = explicitBodyMosqueId?.trim() || null;
   const requestedMosqueId = bodyMosqueId ?? queryMosqueId ?? headerMosqueId;
+
+  const checkMosqueScope = async (
+    targetId: string,
+    missingMsg: string,
+  ): Promise<{ ok: true; mosqueId: string } | { ok: false; status: number; error: string }> => {
+    const localId = await findLocalMosqueIdByHints({
+      mosqueId: targetId,
+      mosqueSlug: options?.mosqueSlug,
+      mosqueName: options?.mosqueName,
+    });
+    if (localId) {
+      return { ok: true, mosqueId: localId };
+    }
+    if (options?.allowFirestoreFallback) {
+      const bearer = extractBearerSessionToken(request);
+      if (bearer && bearer.split(".").length === 3 && STAFF_LIMITS.ID_PATTERN.test(targetId)) {
+        const { getFirestoreDocRest } = await import("../firebase/rest.server.ts");
+        const firestoreDoc = await getFirestoreDocRest(
+          bearer,
+          `mosques/${encodeURIComponent(targetId)}`,
+        ).catch(() => null);
+        if (firestoreDoc) {
+          return { ok: true, mosqueId: targetId };
+        }
+      }
+    }
+    return { ok: false, status: 404, error: missingMsg };
+  };
 
   if (!session.isPrimaryAdmin) {
     if (!session.mosqueId) {
@@ -312,19 +392,13 @@ export async function resolveScopedMosqueId(
     if (requestedMosqueId && requestedMosqueId !== session.mosqueId) {
       return { ok: false, status: 403, error: "لا تملك صلاحية الوصول إلى بيانات مسجد آخر" };
     }
-    if (!(await mosqueExists(session.mosqueId))) {
-      return { ok: false, status: 404, error: "المسجد المرتبط بهذا الحساب غير موجود" };
-    }
-    return { ok: true, mosqueId: session.mosqueId };
+    return checkMosqueScope(session.mosqueId, "المسجد المرتبط بهذا الحساب غير موجود");
   }
 
   if (!requestedMosqueId) {
     return { ok: false, status: 400, error: "اختر المسجد أولاً" };
   }
-  if (!(await mosqueExists(requestedMosqueId))) {
-    return { ok: false, status: 404, error: "المسجد غير موجود" };
-  }
-  return { ok: true, mosqueId: requestedMosqueId };
+  return checkMosqueScope(requestedMosqueId, "المسجد غير موجود");
 }
 
 export async function resolveSession(request: Request): Promise<StaffSessionUser | null> {
@@ -336,7 +410,7 @@ export async function resolveSession(request: Request): Promise<StaffSessionUser
   if (bearerToken) {
     userId = await verifySessionToken(bearerToken);
     if (!userId && bearerToken.split(".").length === 3) {
-      const firebaseUser = await resolveSessionFromFirebaseIdToken(bearerToken);
+      const firebaseUser = await resolveSessionFromFirebaseIdToken(bearerToken, request);
       if (firebaseUser) return firebaseUser;
     }
   }
@@ -360,6 +434,7 @@ export async function resolveSession(request: Request): Promise<StaffSessionUser
       firebaseLinked: Boolean(row.firebaseUid),
       role: row.role === "admin" ? "admin" : "teacher",
       isPrimaryAdmin: row.isPrimaryAdmin,
+      isBootstrapAdmin: row.isPrimaryAdmin && row.createdById === row.id,
       mosqueId: row.mosqueId ?? null,
       ...mosqueMeta,
     };
@@ -380,6 +455,7 @@ export async function resolveSession(request: Request): Promise<StaffSessionUser
           firebaseUid: staffAccounts.firebaseUid,
           role: staffAccounts.role,
           isPrimaryAdmin: staffAccounts.isPrimaryAdmin,
+          createdById: staffAccounts.createdById,
         })
         .from(staffAccounts)
         .where(eq(staffAccounts.id, userId))
@@ -397,6 +473,7 @@ export async function resolveSession(request: Request): Promise<StaffSessionUser
         firebaseLinked: Boolean(row.firebaseUid),
         role: row.role === "admin" ? "admin" : "teacher",
         isPrimaryAdmin: row.isPrimaryAdmin,
+        isBootstrapAdmin: row.isPrimaryAdmin && row.createdById === row.id,
         mosqueId: row.mosqueId ?? null,
         ...mosqueMeta,
       };
@@ -411,32 +488,62 @@ export async function resolveSession(request: Request): Promise<StaffSessionUser
 
 async function resolveSessionFromFirebaseIdToken(
   idToken: string,
+  request: Request,
 ): Promise<StaffSessionUser | null> {
   try {
     const { verifyFirebaseIdToken } = await import("../firebase-admin.ts");
     const decoded = await verifyFirebaseIdToken(idToken);
-    if (!decoded?.uid || decoded.email_verified !== true) return null;
+    let restResolved: { session: StaffSessionUser } | null = null;
+
+    if (!decoded?.uid) {
+      const { resolveSessionRest } = await import("../firebase/rest.server.ts");
+      restResolved = await resolveSessionRest(request);
+      if (!restResolved) return null;
+    }
+
+    const uid = decoded?.uid ?? restResolved!.session.id;
+    const rawEmail = decoded?.email ?? restResolved?.session.email ?? null;
+    const cleanEmail = rawEmail ? normalizeEmail(rawEmail) : null;
+    const isSyntheticStaffEmail = Boolean(cleanEmail?.endsWith("@rijal-alfajr.app"));
+    const derivedUsername =
+      cleanEmail && isSyntheticStaffEmail ? normalizeUsername(emailToLogin(cleanEmail)) : null;
 
     if (!isDatabaseConfigured()) {
-      const row = Array.from(getMemoryStore().staffAccounts.values()).find(
-        (a) => a.firebaseUid === decoded.uid,
+      const mem = getMemoryStore();
+      const row = Array.from(mem.staffAccounts.values()).find(
+        (a) =>
+          a.firebaseUid === uid ||
+          a.id === uid ||
+          (cleanEmail && a.email && normalizeEmail(a.email) === cleanEmail) ||
+          (derivedUsername && normalizeUsername(a.username) === derivedUsername),
       );
-      if (!row) return null;
-      const mosqueMeta = getMosqueMetaSync(row.mosqueId);
-      return {
-        id: row.id,
-        name: row.name,
-        username: row.username,
-        email: row.email ?? null,
-        firebaseLinked: true,
-        role: row.role === "admin" ? "admin" : "teacher",
-        isPrimaryAdmin: row.isPrimaryAdmin,
-        mosqueId: row.mosqueId ?? null,
-        ...mosqueMeta,
-      };
+      if (row) {
+        const mosqueMeta = getMosqueMetaSync(row.mosqueId);
+        return {
+          id: row.id,
+          name: row.name,
+          username: row.username,
+          email: row.email ?? cleanEmail,
+          firebaseLinked: true,
+          role: row.role === "admin" ? "admin" : "teacher",
+          isPrimaryAdmin: row.isPrimaryAdmin,
+          isBootstrapAdmin: row.isPrimaryAdmin && row.createdById === row.id,
+          mosqueId: row.mosqueId ?? null,
+          ...mosqueMeta,
+        };
+      }
+      if (!restResolved) {
+        const { resolveSessionRest } = await import("../firebase/rest.server.ts");
+        restResolved = await resolveSessionRest(request);
+      }
+      return restResolved?.session ?? null;
     }
 
     const db = getDb();
+    const conditions = [eq(staffAccounts.firebaseUid, uid), eq(staffAccounts.id, uid)];
+    if (cleanEmail) conditions.push(eq(staffAccounts.email, cleanEmail));
+    if (derivedUsername) conditions.push(eq(staffAccounts.username, derivedUsername));
+
     const rows = await db
       .select({
         id: staffAccounts.id,
@@ -447,27 +554,80 @@ async function resolveSessionFromFirebaseIdToken(
         firebaseUid: staffAccounts.firebaseUid,
         role: staffAccounts.role,
         isPrimaryAdmin: staffAccounts.isPrimaryAdmin,
+        createdById: staffAccounts.createdById,
       })
       .from(staffAccounts)
-      .where(eq(staffAccounts.firebaseUid, decoded.uid))
+      .where(or(...conditions))
       .limit(1);
 
     const row = rows[0];
-    if (!row) return null;
-    const mosqueMeta = await getMosqueMetaAsync(row.mosqueId);
-    return {
-      id: row.id,
-      name: row.name,
-      username: row.username,
-      email: row.email ?? null,
-      firebaseLinked: Boolean(row.firebaseUid),
-      role: row.role === "admin" ? "admin" : "teacher",
-      isPrimaryAdmin: row.isPrimaryAdmin,
-      mosqueId: row.mosqueId ?? null,
-      ...mosqueMeta,
-    };
+    if (row) {
+      const mosqueMeta = await getMosqueMetaAsync(row.mosqueId);
+      return {
+        id: row.id,
+        name: row.name,
+        username: row.username,
+        email: row.email ?? cleanEmail,
+        firebaseLinked: Boolean(row.firebaseUid ?? true),
+        role: row.role === "admin" ? "admin" : "teacher",
+        isPrimaryAdmin: row.isPrimaryAdmin,
+        isBootstrapAdmin: row.isPrimaryAdmin && row.createdById === row.id,
+        mosqueId: row.mosqueId ?? null,
+        ...mosqueMeta,
+      };
+    }
+
+    if (!restResolved) {
+      const { resolveSessionRest } = await import("../firebase/rest.server.ts");
+      restResolved = await resolveSessionRest(request);
+    }
+    return restResolved?.session ?? null;
   } catch {
     return null;
+  }
+}
+
+export async function resolveLocalStaffIdsForSession(
+  session: Pick<StaffSessionUser, "id" | "email" | "username">,
+): Promise<string[]> {
+  const ids = new Set<string>();
+  const cleanEmail = session.email ? normalizeEmail(session.email) : null;
+  const cleanUsername = session.username ? normalizeUsername(session.username) : null;
+
+  if (!isDatabaseConfigured()) {
+    const mem = getMemoryStore();
+    ids.add(session.id);
+    for (const acc of mem.staffAccounts.values()) {
+      if (
+        acc.id === session.id ||
+        acc.firebaseUid === session.id ||
+        (cleanEmail && acc.email && normalizeEmail(acc.email) === cleanEmail) ||
+        (cleanUsername && normalizeUsername(acc.username) === cleanUsername)
+      ) {
+        ids.add(acc.id);
+      }
+    }
+    return Array.from(ids);
+  }
+
+  try {
+    const db = getDb();
+    const conditions = [
+      eq(staffAccounts.id, session.id),
+      eq(staffAccounts.firebaseUid, session.id),
+    ];
+    if (cleanEmail) conditions.push(eq(staffAccounts.email, cleanEmail));
+    if (cleanUsername) conditions.push(eq(staffAccounts.username, cleanUsername));
+    const rows = await db
+      .select({ id: staffAccounts.id })
+      .from(staffAccounts)
+      .where(or(...conditions));
+    for (const r of rows) {
+      ids.add(r.id);
+    }
+    return Array.from(ids);
+  } catch {
+    return [];
   }
 }
 
@@ -515,6 +675,7 @@ export async function authenticateOrBootstrapWithFirebaseToken(
         firebaseLinked: true,
         role: matched.role === "admin" ? "admin" : "teacher",
         isPrimaryAdmin: matched.isPrimaryAdmin,
+        isBootstrapAdmin: matched.isPrimaryAdmin && matched.createdById === matched.id,
         mosqueId: matched.mosqueId ?? null,
         ...mosqueMeta,
       };
@@ -551,6 +712,7 @@ export async function authenticateOrBootstrapWithFirebaseToken(
         firebaseLinked: true,
         role: "admin",
         isPrimaryAdmin: true,
+        isBootstrapAdmin: true,
         mosqueId: null,
         mosqueName: null,
         mosqueLogoUrl: null,
@@ -580,6 +742,7 @@ export async function authenticateOrBootstrapWithFirebaseToken(
           firebaseUid: staffAccounts.firebaseUid,
           role: staffAccounts.role,
           isPrimaryAdmin: staffAccounts.isPrimaryAdmin,
+          createdById: staffAccounts.createdById,
         })
         .from(staffAccounts)
         .where(or(eq(staffAccounts.firebaseUid, decoded.uid), eq(staffAccounts.email, cleanEmail)))
@@ -608,6 +771,7 @@ export async function authenticateOrBootstrapWithFirebaseToken(
           firebaseLinked: true,
           role: matched.role === "admin" ? "admin" : "teacher",
           isPrimaryAdmin: matched.isPrimaryAdmin,
+          isBootstrapAdmin: matched.isPrimaryAdmin && matched.createdById === matched.id,
           mosqueId: matched.mosqueId ?? null,
           ...mosqueMeta,
         };
@@ -646,6 +810,7 @@ export async function authenticateOrBootstrapWithFirebaseToken(
           firebaseLinked: true,
           role: "admin",
           isPrimaryAdmin: true,
+          isBootstrapAdmin: true,
           mosqueId: null,
           mosqueName: null,
           mosqueLogoUrl: null,
@@ -836,6 +1001,7 @@ export async function setupPrimaryAdmin(input: {
         username: cleanUsername,
         role: "admin",
         isPrimaryAdmin: true,
+        isBootstrapAdmin: true,
         mosqueId: null,
         mosqueName: null,
         mosqueLogoUrl: null,
@@ -882,6 +1048,7 @@ export async function setupPrimaryAdmin(input: {
           username: cleanUsername,
           role: "admin",
           isPrimaryAdmin: true,
+          isBootstrapAdmin: true,
           mosqueId: null,
           mosqueName: null,
           mosqueLogoUrl: null,
@@ -923,6 +1090,7 @@ export async function authenticateStaffCredentials(input: {
       firebaseLinked: Boolean(row.firebaseUid),
       role: row.role === "admin" ? "admin" : "teacher",
       isPrimaryAdmin: row.isPrimaryAdmin,
+      isBootstrapAdmin: row.isPrimaryAdmin && row.createdById === row.id,
       mosqueId: row.mosqueId ?? null,
       ...mosqueMeta,
     };
@@ -942,6 +1110,7 @@ export async function authenticateStaffCredentials(input: {
         passwordSalt: staffAccounts.passwordSalt,
         role: staffAccounts.role,
         isPrimaryAdmin: staffAccounts.isPrimaryAdmin,
+        createdById: staffAccounts.createdById,
       })
       .from(staffAccounts)
       .where(eq(staffAccounts.username, cleanUsername))
@@ -966,6 +1135,7 @@ export async function authenticateStaffCredentials(input: {
       firebaseLinked: Boolean(row.firebaseUid),
       role: row.role === "admin" ? "admin" : "teacher",
       isPrimaryAdmin: row.isPrimaryAdmin,
+      isBootstrapAdmin: row.isPrimaryAdmin && row.createdById === row.id,
       mosqueId: row.mosqueId ?? null,
       ...mosqueMeta,
     };
@@ -1445,57 +1615,130 @@ export async function updateStaffAccount(
 export async function deleteStaffAccount(
   actor: StaffSessionUser,
   accountId: string,
-): Promise<{ ok: true } | { ok: false; error: string; status: number }> {
+  hints?: { uid?: string; email?: string; username?: string },
+): Promise<{ ok: true; deletedId?: string } | { ok: false; error: string; status: number }> {
+  const cleanAccountId = accountId.trim();
+  const cleanUid = hints?.uid?.trim() || null;
+  const cleanEmail = hints?.email ? normalizeEmail(hints.email) : null;
+  const cleanUsername = hints?.username ? normalizeUsername(hints.username) : null;
+
   if (!isDatabaseConfigured()) {
     const mem = getMemoryStore();
-    const target = mem.staffAccounts.get(accountId);
+    const target =
+      mem.staffAccounts.get(cleanAccountId) ??
+      Array.from(mem.staffAccounts.values()).find(
+        (a) =>
+          (cleanUid && a.firebaseUid === cleanUid) ||
+          (cleanEmail && a.email && normalizeEmail(a.email) === cleanEmail) ||
+          (cleanUsername && normalizeUsername(a.username) === cleanUsername),
+      );
     if (!target) {
       return { ok: false, error: "الحساب غير موجود", status: 404 };
     }
-    if (!actor.isPrimaryAdmin && target.mosqueId !== actor.mosqueId) {
+    const actorLocalMosqueId =
+      !actor.isPrimaryAdmin && actor.mosqueId
+        ? await findLocalMosqueIdByHints({
+            mosqueId: actor.mosqueId,
+            mosqueName: actor.mosqueName,
+          })
+        : null;
+    const sameMosque =
+      target.mosqueId === actor.mosqueId ||
+      Boolean(actorLocalMosqueId && target.mosqueId === actorLocalMosqueId);
+    if (
+      !actor.isPrimaryAdmin &&
+      (!sameMosque || target.isPrimaryAdmin || target.role === "admin")
+    ) {
       return { ok: false, error: "لا تملك صلاحية حذف هذا الحساب", status: 403 };
     }
-    if (target.id === actor.id) {
+    if (target.id === actor.id || (target.firebaseUid && target.firebaseUid === actor.id)) {
       return { ok: false, error: "لا يمكنك حذف حسابك الحالي", status: 403 };
     }
     if (target.isPrimaryAdmin) {
-      return { ok: false, error: "لا يمكن حذف حساب المدير الأساسي", status: 403 };
+      const otherPrimary = Array.from(mem.staffAccounts.values()).some(
+        (a) => a.isPrimaryAdmin && a.id !== target.id,
+      );
+      if (!actor.isPrimaryAdmin || !otherPrimary) {
+        return { ok: false, error: "لا يمكن حذف حساب المدير الأساسي", status: 403 };
+      }
     }
     mem.staffAccounts.delete(target.id);
+    const ownerIds = new Set([target.id, ...(target.firebaseUid ? [target.firebaseUid] : [])]);
+    for (const ownerId of ownerIds) {
+      mem.assistantChats.delete(ownerId);
+    }
+    for (const [convId, conv] of mem.assistantConversations.entries()) {
+      if (ownerIds.has(conv.userId)) {
+        mem.assistantConversations.delete(convId);
+        mem.assistantMessages.delete(convId);
+      }
+    }
+    for (const [noteId, note] of mem.assistantNotes.entries()) {
+      if (ownerIds.has(note.userId)) {
+        mem.assistantNotes.delete(noteId);
+      }
+    }
     persistMemoryStore();
     sessionUserCache.delete(target.id);
-    return { ok: true };
+    return { ok: true, deletedId: target.id };
   }
 
   try {
     const db = getDb();
+    const lookupConds = [eq(staffAccounts.id, cleanAccountId)];
+    if (cleanUid) lookupConds.push(eq(staffAccounts.firebaseUid, cleanUid));
+    if (cleanEmail) lookupConds.push(eq(staffAccounts.email, cleanEmail));
+    if (cleanUsername) lookupConds.push(eq(staffAccounts.username, cleanUsername));
+
     const targetRows = await db
       .select({
         id: staffAccounts.id,
         mosqueId: staffAccounts.mosqueId,
+        firebaseUid: staffAccounts.firebaseUid,
+        role: staffAccounts.role,
         isPrimaryAdmin: staffAccounts.isPrimaryAdmin,
       })
       .from(staffAccounts)
-      .where(eq(staffAccounts.id, accountId))
+      .where(or(...lookupConds))
       .limit(1);
 
     const target = targetRows[0];
     if (!target) {
       return { ok: false, error: "الحساب غير موجود", status: 404 };
     }
-    if (!actor.isPrimaryAdmin && target.mosqueId !== actor.mosqueId) {
+    const actorLocalMosqueId =
+      !actor.isPrimaryAdmin && actor.mosqueId
+        ? await findLocalMosqueIdByHints({
+            mosqueId: actor.mosqueId,
+            mosqueName: actor.mosqueName,
+          })
+        : null;
+    const sameMosque =
+      target.mosqueId === actor.mosqueId ||
+      Boolean(actorLocalMosqueId && target.mosqueId === actorLocalMosqueId);
+    if (
+      !actor.isPrimaryAdmin &&
+      (!sameMosque || target.isPrimaryAdmin || target.role === "admin")
+    ) {
       return { ok: false, error: "لا تملك صلاحية حذف هذا الحساب", status: 403 };
     }
-    if (target.id === actor.id) {
+    if (target.id === actor.id || (target.firebaseUid && target.firebaseUid === actor.id)) {
       return { ok: false, error: "لا يمكنك حذف حسابك الحالي", status: 403 };
     }
     if (target.isPrimaryAdmin) {
-      return { ok: false, error: "لا يمكن حذف حساب المدير الأساسي", status: 403 };
+      const primaryRows = await db
+        .select({ id: staffAccounts.id })
+        .from(staffAccounts)
+        .where(eq(staffAccounts.isPrimaryAdmin, true));
+      const otherPrimary = primaryRows.some((r) => r.id !== target.id);
+      if (!actor.isPrimaryAdmin || !otherPrimary) {
+        return { ok: false, error: "لا يمكن حذف حساب المدير الأساسي", status: 403 };
+      }
     }
 
     await db.delete(staffAccounts).where(and(eq(staffAccounts.id, target.id)));
     sessionUserCache.delete(target.id);
-    return { ok: true };
+    return { ok: true, deletedId: target.id };
   } catch (error) {
     console.error("Failed to delete staff account:", error);
     throw new Error("تعذّر حذف الحساب", { cause: error });

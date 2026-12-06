@@ -86,6 +86,7 @@ function AdminPage() {
     uid: currentUserUid,
     email: currentUserEmail,
     isPrimaryAdmin,
+    isBootstrapAdmin,
     mosqueId: contextMosqueId,
     mosqueName,
     mosqueLogoUrl,
@@ -198,7 +199,7 @@ function AdminPage() {
       return;
     }
 
-    const isCreatingPrimaryAdmin = isPrimaryAdmin && accountType === "primary_admin";
+    const isCreatingPrimaryAdmin = Boolean(isBootstrapAdmin) && accountType === "primary_admin";
     const targetRole: StaffRole =
       isCreatingPrimaryAdmin || accountType === "admin" ? "admin" : "teacher";
 
@@ -602,7 +603,7 @@ function AdminPage() {
             <div
               className={cn(
                 "mt-4 grid gap-2 rounded-2xl bg-background/40 p-1",
-                isPrimaryAdmin ? "grid-cols-3" : "grid-cols-2",
+                isBootstrapAdmin ? "grid-cols-3" : "grid-cols-2",
               )}
             >
               <button
@@ -629,7 +630,7 @@ function AdminPage() {
               >
                 {isPrimaryAdmin ? "مدير فرعي" : "مدير"}
               </button>
-              {isPrimaryAdmin && (
+              {isBootstrapAdmin && (
                 <button
                   type="button"
                   onClick={() => setAccountType("primary_admin")}
@@ -644,7 +645,7 @@ function AdminPage() {
                 </button>
               )}
             </div>
-            {isPrimaryAdmin && accountType === "primary_admin" && (
+            {isBootstrapAdmin && accountType === "primary_admin" && (
               <p className="mt-2.5 rounded-xl border border-primary/25 bg-primary/10 px-3 py-2 text-xs text-foreground">
                 يملك المدير الأساسي كامل الصلاحيات على جميع المساجد وبدون الارتباط بمسجد واحد.
               </p>

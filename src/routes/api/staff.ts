@@ -1,4 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
+import { deleteStaffAccountRest, extractBearerToken } from "@/lib/firebase/rest.server";
 import {
   createStaffAccount,
   deleteStaffAccount,
@@ -153,19 +154,41 @@ export const Route = createFileRoute("/api/staff")({
 
           const url = new URL(request.url);
           let id = url.searchParams.get("id")?.trim() ?? "";
-          if (!id) {
-            try {
-              const body = (await request.json()) as Record<string, unknown>;
-              if (typeof body["id"] === "string") id = body["id"].trim();
-            } catch {
-              /* ignore empty body */
-            }
+          let uid = url.searchParams.get("uid")?.trim() ?? "";
+          let email = url.searchParams.get("email")?.trim() ?? "";
+          let username = url.searchParams.get("username")?.trim() ?? "";
+          try {
+            const body = (await request.json()) as Record<string, unknown>;
+            if (!id && typeof body["id"] === "string") id = body["id"].trim();
+            if (!uid && typeof body["uid"] === "string") uid = body["uid"].trim();
+            if (!email && typeof body["email"] === "string") email = body["email"].trim();
+            if (!username && typeof body["username"] === "string")
+              username = body["username"].trim();
+          } catch {
+            /* ignore empty body */
           }
           if (!id) return jsonError(400, "معرّف الحساب مطلوب");
 
-          const res = await deleteStaffAccount(session, id);
-          if (!res.ok) return jsonError(res.status, res.error);
-          return Response.json({ ok: true });
+          const res = await deleteStaffAccount(session, id, { uid, email, username });
+
+          const skipFirestoreSync = request.headers.get("x-skip-firestore-sync") === "1";
+          const bearer = extractBearerToken(request);
+          let deletedInFirestore = false;
+          if (!skipFirestoreSync && bearer && (res.ok || res.status === 404)) {
+            deletedInFirestore = await deleteStaffAccountRest(bearer, id, {
+              uid,
+              email,
+              username,
+            });
+          }
+
+          if (!res.ok) {
+            if (res.status === 404 && (skipFirestoreSync || deletedInFirestore)) {
+              return Response.json({ ok: true, deleted: deletedInFirestore });
+            }
+            return jsonError(res.status, res.error);
+          }
+          return Response.json({ ok: true, deleted: true });
         } catch (error) {
           console.error("DELETE /api/staff error:", error);
           return jsonError(500, error instanceof Error ? error.message : "تعذّر حذف الحساب");

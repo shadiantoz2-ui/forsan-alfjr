@@ -62,7 +62,9 @@ import type {
 export type { DayRow };
 
 export type RenameResult =
-  { status: "renamed" | "invalid" } | { status: "duplicate"; existing: string };
+  | { status: "renamed"; full_name?: string }
+  | { status: "invalid" }
+  | { status: "duplicate"; existing: string };
 
 export type AuthStateResponse = {
   needsSetup: boolean;
@@ -390,8 +392,12 @@ export const studentAttendanceQuery = (studentId: string, mosqueIdOverride?: str
   });
 };
 
-export async function renameStudent(id: string, rawName: string): Promise<RenameResult> {
-  const mosqueId = requireClientMosqueId();
+export async function renameStudent(
+  id: string,
+  rawName: string,
+  mosqueIdOverride?: string | null,
+): Promise<RenameResult> {
+  const mosqueId = requireClientMosqueId(mosqueIdOverride);
   return renameStudentFirestore(mosqueId, id, rawName);
 }
 

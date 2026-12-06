@@ -13,6 +13,12 @@ import {
   resolveSessionRest,
   verifySameOriginMutation,
 } from "@/lib/firebase/rest.server";
+import {
+  clearAllAssistantConversations,
+  deleteAssistantConversation,
+  deleteAssistantNote,
+} from "@/lib/server/assistant-db.server";
+import { findLocalMosqueIdByHints, resolveLocalStaffIdsForSession } from "@/lib/server/auth.server";
 
 function jsonError(status: number, message: string) {
   return Response.json({ error: { message } }, { status });
@@ -129,6 +135,14 @@ export const Route = createFileRoute("/api/assistant-chat")({
           const scoped = await resolveScopedMosqueRest(request, resolved);
           if (!scoped.ok) return jsonError(scoped.status, scoped.error);
 
+          const [localStaffIds, localMosqueId] = await Promise.all([
+            resolveLocalStaffIdsForSession(resolved.session),
+            findLocalMosqueIdByHints({
+              mosqueId: scoped.mosqueId,
+              mosqueName: scoped.mosqueName,
+            }),
+          ]);
+
           const url = new URL(request.url);
           const noteId = url.searchParams.get("noteId");
           const conversationId = url.searchParams.get("conversationId");
@@ -140,7 +154,13 @@ export const Route = createFileRoute("/api/assistant-chat")({
               scoped.mosqueId,
               noteId,
             );
-            if (!res.deleted) return jsonError(404, "الملاحظة غير موجودة");
+            let deletedInDb = false;
+            for (const staffId of localStaffIds) {
+              if (await deleteAssistantNote(staffId, noteId)) {
+                deletedInDb = true;
+              }
+            }
+            if (!res.deleted && !deletedInDb) return jsonError(404, "الملاحظة غير موجودة");
             return Response.json({ ok: true, stats: res.stats });
           }
 
@@ -151,6 +171,9 @@ export const Route = createFileRoute("/api/assistant-chat")({
               scoped.mosqueId,
               conversationId,
             );
+            for (const staffId of localStaffIds) {
+              await deleteAssistantConversation(staffId, conversationId);
+            }
             return Response.json({ ok: true, stats });
           }
 
@@ -159,6 +182,14 @@ export const Route = createFileRoute("/api/assistant-chat")({
             resolved.user.uid,
             scoped.mosqueId,
           );
+          for (const staffId of localStaffIds) {
+            if (localMosqueId) {
+              await clearAllAssistantConversations(staffId, localMosqueId);
+            }
+            if (!localMosqueId || localMosqueId !== scoped.mosqueId) {
+              await clearAllAssistantConversations(staffId, scoped.mosqueId);
+            }
+          }
           return Response.json({ ok: true, stats });
         } catch (error) {
           console.error("DELETE /api/assistant-chat error:", error);

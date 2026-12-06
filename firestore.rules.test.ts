@@ -5,6 +5,7 @@ import { resolve } from "node:path";
 import {
   assistantChatDocId,
   attendanceDocId,
+  canCreatePrimaryAdmin,
   canDeleteStaffAccount,
   canEditStaffAccount,
   emailDocKey,
@@ -71,7 +72,12 @@ test("protects bootstrap admin and current admin from self-deletion or demotion 
   assert.ok(rules.includes("existing().isPrimaryAdmin == false"));
   assert.ok(
     rules.includes(
-      "isPrimaryAdmin()\n            && incoming().isPrimaryAdmin == true\n            && incoming().role == 'admin'\n            && incoming().mosqueId == null",
+      "isPrimaryBootstrapAdmin(request.auth.uid)\n            && incoming().isPrimaryAdmin == true\n            && incoming().role == 'admin'\n            && incoming().mosqueId == null",
+    ),
+  );
+  assert.ok(
+    rules.includes(
+      "isPrimaryBootstrapAdmin(request.auth.uid)\n            && incoming().isPrimaryAdmin == true\n            && incoming().mosqueId == null",
     ),
   );
 });
@@ -286,6 +292,13 @@ test("pure domain helpers enforce Firestore ID safety, mosque validation, and st
     ...primaryAdmin,
     isBootstrapAdmin: true,
   };
+
+  // Only the bootstrap main account can create new primary admin accounts
+  assert.equal(canCreatePrimaryAdmin(bootstrapPrimaryAdmin), true);
+  assert.equal(canCreatePrimaryAdmin(otherPrimaryAdmin), false);
+  assert.equal(canCreatePrimaryAdmin(primaryAdmin), false);
+  assert.equal(canCreatePrimaryAdmin(subAdminA), false);
+  assert.equal(canCreatePrimaryAdmin(teacherA), false);
 
   // Primary admin can edit teachers, sub-admins, and other primary admins; delete teachers, sub-admins, and non-bootstrap primary admins
   assert.equal(canEditStaffAccount(primaryAdmin, teacherA), true);

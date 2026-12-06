@@ -75,6 +75,7 @@ export type StaffSessionUser = {
   firebaseLinked?: boolean;
   role: StaffRole;
   isPrimaryAdmin: boolean;
+  isBootstrapAdmin?: boolean;
   mosqueId: string | null;
   mosqueName?: string | null;
   mosqueLogoUrl?: string | null;

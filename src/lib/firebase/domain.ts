@@ -67,6 +67,14 @@ export function assistantChatDocId(userId: string, mosqueId: string): string {
   return `${userId}_${mosqueId}`;
 }
 
+export function canCreatePrimaryAdmin(actor: {
+  role: StaffRole;
+  isPrimaryAdmin: boolean;
+  isBootstrapAdmin?: boolean;
+}): boolean {
+  return actor.role === "admin" && actor.isPrimaryAdmin && Boolean(actor.isBootstrapAdmin);
+}
+
 export function canEditStaffAccount(
   actor: { role: StaffRole; isPrimaryAdmin: boolean; mosqueId: string | null },
   target: { role: StaffRole; isPrimaryAdmin: boolean; mosqueId: string | null },

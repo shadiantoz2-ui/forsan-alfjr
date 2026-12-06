@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   attendanceDocId,
+  canCreatePrimaryAdmin,
   canDeleteStaffAccount,
   canEditStaffAccount,
   canRoleEnterData,
@@ -224,5 +225,19 @@ describe("Firebase Staff & Attendance Domain", () => {
         mosqueId: null,
       }),
     ).toBe(false);
+  });
+
+  it("allows only the main bootstrap admin to create primary admin accounts", () => {
+    expect(
+      canCreatePrimaryAdmin({ role: "admin", isPrimaryAdmin: true, isBootstrapAdmin: true }),
+    ).toBe(true);
+    expect(
+      canCreatePrimaryAdmin({ role: "admin", isPrimaryAdmin: true, isBootstrapAdmin: false }),
+    ).toBe(false);
+    expect(canCreatePrimaryAdmin({ role: "admin", isPrimaryAdmin: true })).toBe(false);
+    expect(
+      canCreatePrimaryAdmin({ role: "admin", isPrimaryAdmin: false, isBootstrapAdmin: false }),
+    ).toBe(false);
+    expect(canCreatePrimaryAdmin({ role: "teacher", isPrimaryAdmin: false })).toBe(false);
   });
 });

@@ -288,6 +288,7 @@ export async function registerInitialAdmin(input: {
     firebaseLinked: true,
     role: "admin",
     isPrimaryAdmin: true,
+    isBootstrapAdmin: true,
     mosqueId: null,
     mosqueName: null,
     mosqueLogoUrl: null,
@@ -416,7 +417,13 @@ export async function resolveAndSyncStaffSession(
     };
   }
 
-  const mosqueMeta = await fetchMosqueMetaForSession(parsed.mosqueId);
+  const [mosqueMeta, bootstrapAdminUid] = await Promise.all([
+    fetchMosqueMetaForSession(parsed.mosqueId),
+    parsed.isPrimaryAdmin ? fetchBootstrapAdminUid() : Promise.resolve(null),
+  ]);
+  const isBootstrapAdmin = Boolean(
+    parsed.isPrimaryAdmin && bootstrapAdminUid && bootstrapAdminUid === user.uid,
+  );
 
   return {
     status: "authorized",
@@ -428,6 +435,7 @@ export async function resolveAndSyncStaffSession(
       firebaseLinked: true,
       role: parsed.role,
       isPrimaryAdmin: parsed.isPrimaryAdmin,
+      isBootstrapAdmin,
       mosqueId: parsed.mosqueId,
       mosqueName: mosqueMeta.mosqueName,
       mosqueLogoUrl: mosqueMeta.mosqueLogoUrl,

@@ -1,5 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { STAFF_LIMITS } from "@/lib/firebase/domain";
+import { deleteMosqueRest, extractBearerToken } from "@/lib/firebase/rest.server";
 import { resolveSession, verifySameOriginMutation } from "@/lib/server/auth.server";
 import {
   createMosque,
@@ -149,19 +150,34 @@ export const Route = createFileRoute("/api/mosques")({
 
           const url = new URL(request.url);
           let id = url.searchParams.get("id")?.trim() ?? "";
-          if (!id) {
-            try {
-              const body = (await request.json()) as Record<string, unknown>;
-              if (typeof body["id"] === "string") id = body["id"].trim();
-            } catch {
-              /* ignore */
-            }
+          let name = url.searchParams.get("name")?.trim() ?? "";
+          let slug = url.searchParams.get("slug")?.trim() ?? "";
+          try {
+            const body = (await request.json()) as Record<string, unknown>;
+            if (!id && typeof body["id"] === "string") id = body["id"].trim();
+            if (!name && typeof body["name"] === "string") name = body["name"].trim();
+            if (!slug && typeof body["slug"] === "string") slug = body["slug"].trim();
+          } catch {
+            /* ignore empty body */
           }
           if (!id) return jsonError(400, "معرّف المسجد مطلوب");
 
-          const deleted = await deleteMosque(id);
-          if (!deleted) return jsonError(404, "المسجد غير موجود");
-          return Response.json({ ok: true });
+          const deletedInDb = await deleteMosque(id, { name, slug });
+
+          const skipFirestoreSync = request.headers.get("x-skip-firestore-sync") === "1";
+          const bearer = extractBearerToken(request);
+          let deletedInFirestore = false;
+          if (!skipFirestoreSync && bearer) {
+            deletedInFirestore = await deleteMosqueRest(bearer, id);
+          }
+
+          if (!skipFirestoreSync && !deletedInDb && !deletedInFirestore) {
+            return jsonError(404, "المسجد غير موجود");
+          }
+          return Response.json({
+            ok: true,
+            deleted: deletedInDb || deletedInFirestore,
+          });
         } catch (error) {
           console.error("DELETE /api/mosques error:", error);
           return jsonError(500, error instanceof Error ? error.message : "تعذّر حذف المسجد");

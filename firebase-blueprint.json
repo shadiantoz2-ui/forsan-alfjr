@@ -291,7 +291,14 @@
           "description": "UID of the staff member who registered the student"
         }
       },
-      "required": ["mosqueId", "full_name", "normalized_name", "createdAt", "updatedAt", "createdByUid"]
+      "required": [
+        "mosqueId",
+        "full_name",
+        "normalized_name",
+        "createdAt",
+        "updatedAt",
+        "createdByUid"
+      ]
     },
     "MosqueAttendance": {
       "title": "MosqueAttendance",

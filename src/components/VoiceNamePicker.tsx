@@ -62,6 +62,10 @@ export type ConfirmResult = "recorded" | "duplicate";
 export type RegisterResult =
   | { status: "created"; student: Student; attendanceRecorded?: boolean }
   | { status: "duplicate"; student: Student | null };
+export type RenameMatchedResult =
+  | { status: "renamed"; full_name?: string }
+  | { status: "invalid" }
+  | { status: "duplicate"; existing: string };
 
 type Phase =
   | { kind: "idle" }
@@ -86,6 +90,7 @@ type Props = {
   students: Student[];
   onConfirm: (student: Student) => Promise<ConfirmResult>;
   onRegister: (name: string) => Promise<RegisterResult>;
+  onRename?: (student: Student, newName: string) => Promise<RenameMatchedResult>;
   currentMosqueId?: string | null;
   prompt?: string;
   successText?: (name: string) => string;
@@ -97,6 +102,7 @@ export function VoiceNamePicker({
   students,
   onConfirm,
   onRegister,
+  onRename,
   currentMosqueId = null,
   prompt = "اضغط على الزر وقل اسمك وكنيتك",
   successText = (n) => `تم تسجيل حضور ${n}`,
@@ -109,6 +115,10 @@ export function VoiceNamePicker({
   const [newName, setNewName] = useState("");
   const [editingHeard, setEditingHeard] = useState(false);
   const [heardError, setHeardError] = useState("");
+  const [editingMatched, setEditingMatched] = useState(false);
+  const [matchedEditName, setMatchedEditName] = useState("");
+  const [matchedEditError, setMatchedEditError] = useState("");
+  const [renamingMatched, setRenamingMatched] = useState(false);
   const [seconds, setSeconds] = useState(0);
   const [level, setLevel] = useState(0);
   const [liveHeard, setLiveHeard] = useState("");
@@ -206,6 +216,9 @@ export function VoiceNamePicker({
     setNewName(bestHeard);
     setEditingHeard(false);
     setHeardError("");
+    setEditingMatched(false);
+    setMatchedEditName(bestMatches[0]?.item.full_name ?? "");
+    setMatchedEditError("");
     setPhase({ kind: "result", heard: bestHeard, matches: bestMatches });
   };
 
@@ -613,9 +626,62 @@ export function VoiceNamePicker({
     }
   };
 
+  const submitMatchedRenameAndConfirm = async (e: FormEvent) => {
+    e.preventDefault();
+    if (phase.kind !== "result" || !phase.matches[0] || !onRename || inFlightSaveRef.current) {
+      return;
+    }
+    const targetStudent = phase.matches[0].item;
+    const clean = cleanDisplayName(matchedEditName);
+    if (clean.split(" ").length < 2) {
+      setMatchedEditError("اكتب الاسم والكنية على الأقل");
+      return;
+    }
+    if (clean === cleanDisplayName(targetStudent.full_name)) {
+      setEditingMatched(false);
+      setMatchedEditError("");
+      await confirm(targetStudent);
+      return;
+    }
+
+    inFlightSaveRef.current = true;
+    setRenamingMatched(true);
+    setMatchedEditError("");
+    try {
+      const res = await onRename(targetStudent, clean);
+      if (res.status === "invalid") {
+        setMatchedEditError("اكتب الاسم والكنية على الأقل");
+        return;
+      }
+      if (res.status === "duplicate") {
+        setMatchedEditError(`اسم مكرر: «${res.existing}» موجود مسبقاً`);
+        return;
+      }
+      const updatedName = res.full_name ?? clean;
+      const updatedStudent: Student = { ...targetStudent, full_name: updatedName };
+      inFlightSaveRef.current = false;
+      setRenamingMatched(false);
+      setEditingMatched(false);
+      await confirm(updatedStudent);
+    } catch (err) {
+      setMatchedEditError(
+        err instanceof ApiError || err instanceof Error
+          ? err.message
+          : "تعذّر تعديل اسم الطالب، حاول مرة أخرى",
+      );
+    } finally {
+      inFlightSaveRef.current = false;
+      setRenamingMatched(false);
+    }
+  };
+
   const reset = () => {
     setEditingHeard(false);
     setHeardError("");
+    setEditingMatched(false);
+    setMatchedEditName("");
+    setMatchedEditError("");
+    setRenamingMatched(false);
     setLiveHeard("");
     lastAudioFileRef.current = null;
     setPhase({ kind: "idle" });
@@ -798,9 +864,29 @@ export function VoiceNamePicker({
 
               <div className="mx-auto mt-6 max-w-md rounded-3xl border border-primary/40 bg-primary/10 p-6">
                 <p className="text-sm text-muted-foreground">هل أنت</p>
-                <p className="font-display mt-2 text-3xl text-gradient-gold md:text-4xl">
-                  {phase.matches[0]?.item.full_name}
-                </p>
+                <div className="mt-2 flex items-center justify-center gap-2.5">
+                  <p className="font-display text-3xl text-gradient-gold md:text-4xl">
+                    {phase.matches[0]?.item.full_name}
+                  </p>
+                  {onRename && phase.matches[0] && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const currentStudent = phase.matches[0]?.item;
+                        if (!currentStudent) return;
+                        setEditingHeard(false);
+                        setMatchedEditName(currentStudent.full_name);
+                        setMatchedEditError("");
+                        setEditingMatched((v) => !v);
+                      }}
+                      aria-label="تعديل اسم الطالب"
+                      title="تعديل اسم الطالب"
+                      className="grid size-9 shrink-0 cursor-pointer place-items-center rounded-full border border-primary/40 bg-background/60 text-primary transition-colors hover:border-primary hover:bg-primary/15 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+                    >
+                      <Pencil className="size-4" />
+                    </button>
+                  )}
+                </div>
                 {phase.matches[0]?.item.homeMosqueName &&
                   currentMosqueId &&
                   phase.matches[0]?.item.homeMosqueId !== currentMosqueId && (
@@ -809,6 +895,63 @@ export function VoiceNamePicker({
                     </p>
                   )}
               </div>
+
+              {editingMatched && phase.matches[0] && (
+                <form
+                  onSubmit={submitMatchedRenameAndConfirm}
+                  className="mx-auto mt-4 max-w-md animate-rise rounded-2xl border border-primary/30 bg-background/40 p-4"
+                >
+                  <p className="mb-2 text-xs text-muted-foreground">
+                    تعديل اسم الطالب قبل تسجيل حضوره:
+                  </p>
+                  <Input
+                    autoFocus
+                    value={matchedEditName}
+                    onChange={(e) => {
+                      setMatchedEditName(e.target.value);
+                      setMatchedEditError("");
+                    }}
+                    placeholder="اكتب الاسم والكنية"
+                    className="h-11 rounded-xl bg-background/50 text-center text-base"
+                    aria-label="تعديل اسم الطالب المسجل"
+                    disabled={renamingMatched}
+                  />
+                  {matchedEditError && (
+                    <p role="alert" className="mt-2 text-xs text-destructive">
+                      {matchedEditError}
+                    </p>
+                  )}
+                  <div className="mt-3 grid grid-cols-2 gap-2.5">
+                    <Button
+                      type="submit"
+                      variant="gold"
+                      size="lg"
+                      disabled={
+                        renamingMatched || cleanDisplayName(matchedEditName).split(" ").length < 2
+                      }
+                    >
+                      {renamingMatched ? (
+                        <Loader2 className="size-4 animate-spin" />
+                      ) : (
+                        <Check className="size-4" />
+                      )}
+                      حفظ وتسجيل الحضور
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="glass"
+                      size="lg"
+                      disabled={renamingMatched}
+                      onClick={() => {
+                        setEditingMatched(false);
+                        setMatchedEditError("");
+                      }}
+                    >
+                      إلغاء
+                    </Button>
+                  </div>
+                </form>
+              )}
               <div className="mt-6 grid grid-cols-2 gap-3 sm:mx-auto sm:max-w-md">
                 <Button
                   variant="success"

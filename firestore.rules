@@ -429,7 +429,7 @@ service cloud.firestore {
             && incoming().authEmail == callerEmail()
           )
           || (
-            isPrimaryAdmin()
+            isPrimaryBootstrapAdmin(request.auth.uid)
             && incoming().isPrimaryAdmin == true
             && incoming().mosqueId == null
             && existsAfter(/databases/$(database)/documents/staff_profiles/$(incoming().uid))
@@ -573,13 +573,16 @@ service cloud.firestore {
           );
         allow update: if isValidId(mosqueId)
           && isValidId(studentId)
-          && isMosqueStaff(mosqueId)
           && isValidStudent(incoming(), mosqueId)
           && incoming().mosqueId == existing().mosqueId
           && incoming().createdAt == existing().createdAt
           && incoming().createdByUid == existing().createdByUid
           && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly(['full_name', 'normalized_name', 'updatedAt']);
+          && incoming().diff(existing()).affectedKeys().hasOnly(['full_name', 'normalized_name', 'updatedAt'])
+          && (
+            isMosqueAdmin(mosqueId)
+            || (isMosqueTeacher(mosqueId) && isTeacherEntryOpen(mosqueId))
+          );
         allow delete: if isValidId(mosqueId) && isValidId(studentId) && isMosqueAdmin(mosqueId);
       }
 
@@ -660,7 +663,7 @@ service cloud.firestore {
         && accountId == emailDocKey(incoming().email)
         && (
           (
-            isPrimaryAdmin()
+            isPrimaryBootstrapAdmin(request.auth.uid)
             && incoming().isPrimaryAdmin == true
             && incoming().role == 'admin'
             && incoming().mosqueId == null
@@ -748,7 +751,7 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           (
-            isPrimaryAdmin()
+            isPrimaryBootstrapAdmin(request.auth.uid)
             && incoming().isPrimaryAdmin == true
             && incoming().role == 'admin'
             && incoming().mosqueId == null

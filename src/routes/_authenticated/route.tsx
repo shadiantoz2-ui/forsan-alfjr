@@ -33,6 +33,7 @@ export const Route = createFileRoute("/_authenticated")({
           role: state.user.role,
           userName: state.user.name,
           isPrimaryAdmin: state.user.isPrimaryAdmin,
+          isBootstrapAdmin: Boolean(state.user.isBootstrapAdmin),
           mosqueId: state.user.mosqueId ?? null,
           mosqueName: state.user.mosqueName ?? null,
           mosqueLogoUrl: state.user.mosqueLogoUrl ?? null,

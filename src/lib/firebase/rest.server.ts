@@ -320,6 +320,14 @@ export async function resolveSessionRest(request: Request): Promise<{
       }
     }
 
+    let isBootstrapAdmin = false;
+    if (parsed.isPrimaryAdmin) {
+      const bootstrapDoc = await getFirestoreDocRest(token, "app_settings/bootstrap").catch(
+        () => null,
+      );
+      isBootstrapAdmin = Boolean(bootstrapDoc && bootstrapDoc["adminUid"] === user.uid);
+    }
+
     return {
       user,
       session: {
@@ -330,6 +338,7 @@ export async function resolveSessionRest(request: Request): Promise<{
         firebaseLinked: true,
         role: parsed.role,
         isPrimaryAdmin: parsed.isPrimaryAdmin,
+        isBootstrapAdmin,
         mosqueId: parsed.mosqueId,
         mosqueName,
         mosqueLogoUrl,
@@ -779,4 +788,267 @@ export async function deleteAssistantNoteRest(
   };
   await saveAssistantChatStateRest(idToken, userId, mosqueId, nextState);
   return { deleted: true, stats: computeAssistantStats(nextState) };
+}
+
+export async function deleteFirestoreDocRest(idToken: string, path: string): Promise<boolean> {
+  const cleanPath = path.replace(/^\/+/, "");
+  const res = await fetch(`${firestoreDocBaseUrl()}/${cleanPath}`, {
+    method: "DELETE",
+    headers: { Authorization: `Bearer ${idToken}` },
+  });
+  if (res.status === 404) return false;
+  if (!res.ok) {
+    const detail = await res.text().catch(() => "");
+    console.error(`Firestore REST DELETE ${cleanPath} failed (${res.status}):`, detail);
+    throw new Error(`Firestore REST DELETE ${cleanPath} failed: ${res.status}`);
+  }
+  return true;
+}
+
+export async function getTeacherEntryEnabledRest(
+  idToken: string,
+  mosqueId: string,
+): Promise<boolean> {
+  const doc = await getFirestoreDocRest(idToken, `mosques/${encodeURIComponent(mosqueId)}`).catch(
+    () => null,
+  );
+  if (!doc) return true;
+  return doc["teacherEntryEnabled"] !== false;
+}
+
+async function queryFirestoreFieldEqualsRest(
+  idToken: string,
+  collectionPath: string,
+  fieldPath: string,
+  value: string,
+): Promise<Array<Record<string, unknown> & { id: string }>> {
+  const { url, collectionId } = buildRunQueryEndpoint(collectionPath);
+  if (!collectionId) return [];
+  const structuredQuery = {
+    from: [{ collectionId }],
+    where: {
+      fieldFilter: {
+        field: { fieldPath },
+        op: "EQUAL",
+        value: { stringValue: value },
+      },
+    },
+    limit: 5000,
+  };
+  const res = await fetch(url, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ structuredQuery }),
+  });
+  if (!res.ok) {
+    if (res.status === 403 || res.status === 404) return [];
+    const detail = await res.text().catch(() => "");
+    console.error(`Firestore REST QUERY ${collectionPath} failed (${res.status}):`, detail);
+    throw new Error(`Firestore REST QUERY ${collectionPath} failed: ${res.status}`);
+  }
+  const rows = (await res.json()) as Array<{ document?: FirestoreDoc }>;
+  return Array.isArray(rows)
+    ? rows
+        .map((row) => row.document)
+        .filter((d): d is FirestoreDoc => Boolean(d))
+        .map((d) => decodeFirestoreDoc(d))
+    : [];
+}
+
+export async function deleteAttendanceRest(
+  idToken: string,
+  mosqueId: string,
+  attendanceId: string,
+  hints?: { studentId?: string; attendedOn?: string },
+): Promise<boolean> {
+  const candidateIds = new Set<string>([attendanceId]);
+  if (attendanceId.startsWith(`${mosqueId}_`)) {
+    candidateIds.add(attendanceId.slice(mosqueId.length + 1));
+  }
+  if (hints?.attendedOn && hints?.studentId) {
+    candidateIds.add(`${hints.attendedOn}_${hints.studentId}`);
+  }
+
+  let deleted = false;
+  for (const cand of candidateIds) {
+    if (!cand) continue;
+    try {
+      const removedGlobal = await deleteFirestoreDocRest(
+        idToken,
+        `global_attendance/${encodeURIComponent(cand)}`,
+      );
+      if (removedGlobal) deleted = true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "";
+      if (!msg.includes("403")) throw err;
+    }
+    try {
+      const removedLegacy = await deleteFirestoreDocRest(
+        idToken,
+        `mosques/${encodeURIComponent(mosqueId)}/attendance/${encodeURIComponent(cand)}`,
+      );
+      if (removedLegacy) deleted = true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "";
+      if (!msg.includes("403")) throw err;
+    }
+  }
+  return deleted;
+}
+
+export async function deleteStudentRest(
+  idToken: string,
+  mosqueId: string,
+  studentId: string,
+): Promise<boolean> {
+  const [globalDocs, legacyDocs] = await Promise.all([
+    queryFirestoreFieldEqualsRest(idToken, "global_attendance", "student_id", studentId).catch(
+      () => [],
+    ),
+    queryFirestoreFieldEqualsRest(
+      idToken,
+      `mosques/${encodeURIComponent(mosqueId)}/attendance`,
+      "student_id",
+      studentId,
+    ).catch(() => []),
+  ]);
+
+  for (const d of globalDocs) {
+    await deleteFirestoreDocRest(idToken, `global_attendance/${encodeURIComponent(d.id)}`).catch(
+      () => false,
+    );
+  }
+  for (const d of legacyDocs) {
+    await deleteFirestoreDocRest(
+      idToken,
+      `mosques/${encodeURIComponent(mosqueId)}/attendance/${encodeURIComponent(d.id)}`,
+    ).catch(() => false);
+  }
+
+  return deleteFirestoreDocRest(
+    idToken,
+    `mosques/${encodeURIComponent(mosqueId)}/students/${encodeURIComponent(studentId)}`,
+  );
+}
+
+export async function deleteStaffAccountRest(
+  idToken: string,
+  accountId: string,
+  hints?: { uid?: string; email?: string; username?: string },
+): Promise<boolean> {
+  const cleanAccountKey = accountId.trim();
+  let targetDoc = await getFirestoreDocRest(
+    idToken,
+    `staff_accounts/${encodeURIComponent(cleanAccountKey)}`,
+  ).catch(() => null);
+
+  if (!targetDoc && hints?.email) {
+    const emailKey = normalizeEmail(hints.email).replace(/[^a-z0-9]/g, "_");
+    targetDoc = await getFirestoreDocRest(
+      idToken,
+      `staff_accounts/${encodeURIComponent(emailKey)}`,
+    ).catch(() => null);
+  }
+  if (!targetDoc && hints?.uid) {
+    const matches = await queryFirestoreFieldEqualsRest(
+      idToken,
+      "staff_accounts",
+      "uid",
+      hints.uid,
+    ).catch(() => []);
+    targetDoc = matches[0] ?? null;
+  }
+
+  if (!targetDoc) return false;
+
+  const uid = typeof targetDoc["uid"] === "string" ? targetDoc["uid"] : (hints?.uid ?? "");
+  const username =
+    typeof targetDoc["username"] === "string"
+      ? normalizeEmail(targetDoc["username"])
+      : normalizeEmail(hints?.username ?? "");
+
+  let deleted = await deleteFirestoreDocRest(
+    idToken,
+    `staff_accounts/${encodeURIComponent(targetDoc.id)}`,
+  );
+  if (uid) {
+    const profileDeleted = await deleteFirestoreDocRest(
+      idToken,
+      `staff_profiles/${encodeURIComponent(uid)}`,
+    ).catch(() => false);
+    if (profileDeleted) deleted = true;
+  }
+  if (username) {
+    const aliasKey = username.replace(/[^a-z0-9]/g, "_");
+    await deleteFirestoreDocRest(idToken, `login_aliases/${encodeURIComponent(aliasKey)}`).catch(
+      () => false,
+    );
+  }
+  return deleted;
+}
+
+export async function deleteMosqueRest(idToken: string, mosqueId: string): Promise<boolean> {
+  const existing = await getFirestoreDocRest(
+    idToken,
+    `mosques/${encodeURIComponent(mosqueId)}`,
+  ).catch(() => null);
+  if (!existing) return false;
+
+  const [globalHome, globalRec, legacyAtt, legacyStudents, mosqueStaff] = await Promise.all([
+    queryFirestoreFieldEqualsRest(idToken, "global_attendance", "home_mosque_id", mosqueId).catch(
+      () => [],
+    ),
+    queryFirestoreFieldEqualsRest(
+      idToken,
+      "global_attendance",
+      "recorded_mosque_id",
+      mosqueId,
+    ).catch(() => []),
+    listFirestoreCollectionRest(
+      idToken,
+      `mosques/${encodeURIComponent(mosqueId)}/attendance`,
+    ).catch(() => []),
+    listFirestoreCollectionRest(idToken, `mosques/${encodeURIComponent(mosqueId)}/students`).catch(
+      () => [],
+    ),
+    queryFirestoreFieldEqualsRest(idToken, "staff_accounts", "mosqueId", mosqueId).catch(() => []),
+  ]);
+
+  const seenGlobal = new Set<string>();
+  for (const d of [...globalHome, ...globalRec]) {
+    if (seenGlobal.has(d.id)) continue;
+    seenGlobal.add(d.id);
+    await deleteFirestoreDocRest(idToken, `global_attendance/${encodeURIComponent(d.id)}`).catch(
+      () => false,
+    );
+  }
+  for (const d of legacyAtt) {
+    await deleteFirestoreDocRest(
+      idToken,
+      `mosques/${encodeURIComponent(mosqueId)}/attendance/${encodeURIComponent(d.id)}`,
+    ).catch(() => false);
+  }
+  for (const d of legacyStudents) {
+    await deleteFirestoreDocRest(
+      idToken,
+      `mosques/${encodeURIComponent(mosqueId)}/students/${encodeURIComponent(d.id)}`,
+    ).catch(() => false);
+  }
+  for (const acc of mosqueStaff) {
+    if (acc["isPrimaryAdmin"] === true) continue;
+    await deleteStaffAccountRest(idToken, acc.id, {
+      uid: typeof acc["uid"] === "string" ? acc["uid"] : undefined,
+      email: typeof acc["email"] === "string" ? acc["email"] : undefined,
+      username: typeof acc["username"] === "string" ? acc["username"] : undefined,
+    }).catch(() => false);
+  }
+  await deleteFirestoreDocRest(
+    idToken,
+    `mosques/${encodeURIComponent(mosqueId)}/public_results/latest`,
+  ).catch(() => false);
+
+  return deleteFirestoreDocRest(idToken, `mosques/${encodeURIComponent(mosqueId)}`);
 }

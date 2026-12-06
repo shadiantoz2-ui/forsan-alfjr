@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, gte, inArray, lte, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, lte, or, type SQL } from "drizzle-orm";
 import {
   computePublicLeaderboard,
   normalizePastAttendanceDates,
@@ -29,7 +29,7 @@ import {
   staffAccounts,
   students,
 } from "../../db/schema.ts";
-import { clearSessionUserCache } from "./auth.server.ts";
+import { clearSessionUserCache, findLocalMosqueIdByHints } from "./auth.server.ts";
 import { ensureInitialDataSeeded, ensureMosqueDefaultSettings, getDb } from "./db.server.ts";
 import {
   createMosqueDatabaseBucket,
@@ -364,30 +364,41 @@ export async function updateMosque(
   }
 }
 
-export async function deleteMosque(mosqueId: string): Promise<boolean> {
-  if (!mosqueId) return false;
+export async function deleteMosque(
+  mosqueId: string,
+  hints?: { name?: string; slug?: string },
+): Promise<boolean> {
+  if (!mosqueId && !hints?.slug && !hints?.name) return false;
+  const targetId = await findLocalMosqueIdByHints({
+    mosqueId,
+    mosqueSlug: hints?.slug,
+    mosqueName: hints?.name,
+  });
+  if (!targetId) return false;
+
   if (!isDatabaseConfigured()) {
     const mem = getMemoryStore();
-    const existed = mem.mosques.delete(mosqueId);
+    const existed = mem.mosques.delete(targetId);
     if (!existed) return false;
-    mem.mosqueDatabases.delete(mosqueId);
+    mem.mosqueDatabases.delete(targetId);
     for (const [id, acc] of mem.staffAccounts.entries()) {
-      if (acc.mosqueId === mosqueId) mem.staffAccounts.delete(id);
+      if (acc.mosqueId === targetId) mem.staffAccounts.delete(id);
     }
     for (const [convId, conv] of mem.assistantConversations.entries()) {
-      if (conv.mosqueId === mosqueId) {
+      if (conv.mosqueId === targetId) {
         mem.assistantConversations.delete(convId);
         mem.assistantMessages.delete(convId);
       }
     }
     for (const [noteId, note] of mem.assistantNotes.entries()) {
-      if (note.mosqueId === mosqueId) mem.assistantNotes.delete(noteId);
+      if (note.mosqueId === targetId) mem.assistantNotes.delete(noteId);
     }
+    mem.assistantToolLogs = mem.assistantToolLogs.filter((t) => t.mosqueId !== targetId);
     persistMemoryStore();
     clearSessionUserCache();
-    settingsPublicCache.delete(mosqueId);
-    settingsEntryCache.delete(mosqueId);
-    invalidateLeaderboardCaches(mosqueId);
+    settingsPublicCache.delete(targetId);
+    settingsEntryCache.delete(targetId);
+    invalidateLeaderboardCaches(targetId);
     return true;
   }
 
@@ -395,13 +406,13 @@ export async function deleteMosque(mosqueId: string): Promise<boolean> {
     const db = getDb();
     const deleted = await db
       .delete(mosques)
-      .where(eq(mosques.id, mosqueId))
+      .where(eq(mosques.id, targetId))
       .returning({ id: mosques.id });
     if (deleted.length > 0) {
       clearSessionUserCache();
-      settingsPublicCache.delete(mosqueId);
-      settingsEntryCache.delete(mosqueId);
-      invalidateLeaderboardCaches(mosqueId);
+      settingsPublicCache.delete(targetId);
+      settingsEntryCache.delete(targetId);
+      invalidateLeaderboardCaches(targetId);
     }
     return deleted.length > 0;
   } catch (error) {
@@ -1025,28 +1036,62 @@ export async function renameStudent(
   }
 }
 
-export async function deleteStudent(mosqueId: string, id: string): Promise<boolean> {
+export async function deleteStudent(
+  mosqueId: string,
+  id: string,
+  hints?: { fullName?: string; mosqueName?: string; mosqueSlug?: string },
+): Promise<boolean> {
   await ensureInitialDataSeeded();
+  const targetMosqueId = await findLocalMosqueIdByHints({
+    mosqueId,
+    mosqueSlug: hints?.mosqueSlug,
+    mosqueName: hints?.mosqueName,
+  });
+  if (!targetMosqueId) return false;
+
+  const validatedName = hints?.fullName ? validateStudentDisplayName(hints.fullName) : null;
+  const targetNormalizedName = validatedName?.valid ? validatedName.normalized_name : "";
+
   if (!isDatabaseConfigured()) {
     const mem = getMemoryStore();
-    const bucket = getMosqueDatabase(mem, mosqueId);
-    const existed = bucket.students.delete(id);
-    if (existed) {
-      for (const [attId, att] of bucket.attendance.entries()) {
-        if (att.studentId === id) bucket.attendance.delete(attId);
+    const bucket = mem.mosqueDatabases.get(targetMosqueId);
+    if (!bucket) return false;
+
+    const targetIds = new Set<string>();
+    if (bucket.students.has(id)) {
+      targetIds.add(id);
+    } else if (targetNormalizedName) {
+      for (const s of bucket.students.values()) {
+        if (s.normalizedName === targetNormalizedName) {
+          targetIds.add(s.id);
+        }
       }
-      persistMemoryStore();
-      invalidateLeaderboardCaches(mosqueId);
     }
-    return existed;
+    if (targetIds.size === 0) return false;
+
+    for (const sid of targetIds) {
+      bucket.students.delete(sid);
+    }
+    for (const [attId, att] of bucket.attendance.entries()) {
+      if (targetIds.has(att.studentId)) {
+        bucket.attendance.delete(attId);
+      }
+    }
+    persistMemoryStore();
+    invalidateLeaderboardCaches(targetMosqueId);
+    return true;
   }
   try {
     const db = getDb();
+    const matchCond = targetNormalizedName
+      ? or(eq(students.id, id), eq(students.normalizedName, targetNormalizedName))
+      : eq(students.id, id);
+
     const deleted = await db
       .delete(students)
-      .where(and(eq(students.id, id), eq(students.mosqueId, mosqueId)))
+      .where(and(eq(students.mosqueId, targetMosqueId), matchCond))
       .returning({ id: students.id });
-    if (deleted.length > 0) invalidateLeaderboardCaches(mosqueId);
+    if (deleted.length > 0) invalidateLeaderboardCaches(targetMosqueId);
     return deleted.length > 0;
   } catch (error) {
     console.error("Failed to delete student:", error);
@@ -1765,30 +1810,182 @@ export async function importAttendanceFromExcel(
   }
 }
 
-export async function deleteAttendance(mosqueId: string, id: string): Promise<boolean> {
+export type DeleteAttendanceHints = {
+  homeMosqueId?: string;
+  studentId?: string;
+  studentName?: string;
+  attendedOn?: string;
+  mosqueName?: string;
+  mosqueSlug?: string;
+};
+
+function parseAttendanceDocIdHints(docId: string): { attendedOn?: string; studentId?: string } {
+  const match = /^(\d{4}-\d{2}-\d{2})_(.+)$/.exec(docId.trim());
+  if (!match) return {};
+  return { attendedOn: match[1], studentId: match[2] };
+}
+
+export async function deleteAttendanceAuthorized(
+  mosqueId: string,
+  id: string,
+  hints?: DeleteAttendanceHints,
+  teacherActor?: { id: string; username: string },
+): Promise<{ deleted: boolean; forbidden?: boolean }> {
   await ensureInitialDataSeeded();
+
+  const parsedDocHints = parseAttendanceDocIdHints(id);
+  const effAttendedOn = hints?.attendedOn?.trim() || parsedDocHints.attendedOn || "";
+  const effStudentId = hints?.studentId?.trim() || parsedDocHints.studentId || "";
+  const effStudentNorm = hints?.studentName
+    ? validateStudentDisplayName(hints.studentName).normalized_name
+    : "";
+
+  const candidateMosqueIds = new Set<string>();
+  const primaryLocalId = await findLocalMosqueIdByHints({
+    mosqueId,
+    mosqueSlug: hints?.mosqueSlug,
+    mosqueName: hints?.mosqueName,
+  });
+  if (primaryLocalId) candidateMosqueIds.add(primaryLocalId);
+  if (hints?.homeMosqueId && hints.homeMosqueId !== mosqueId) {
+    const homeLocalId = await findLocalMosqueIdByHints({ mosqueId: hints.homeMosqueId });
+    if (homeLocalId) candidateMosqueIds.add(homeLocalId);
+  }
+  if (candidateMosqueIds.size === 0) {
+    return { deleted: false };
+  }
+
   if (!isDatabaseConfigured()) {
     const mem = getMemoryStore();
-    const bucket = getMosqueDatabase(mem, mosqueId);
-    const deleted = bucket.attendance.delete(id);
-    if (deleted) {
-      persistMemoryStore();
-      invalidateLeaderboardCaches(mosqueId);
+    let anyDeleted = false;
+    for (const targetMosqueId of candidateMosqueIds) {
+      const bucket = mem.mosqueDatabases.get(targetMosqueId);
+      if (!bucket) continue;
+
+      const matchedEntries = Array.from(bucket.attendance.entries()).filter(([attKey, att]) => {
+        if (attKey === id || att.id === id || att.id === `${targetMosqueId}_${id}`) return true;
+        if (
+          effAttendedOn &&
+          effStudentId &&
+          att.attendedOn === effAttendedOn &&
+          att.studentId === effStudentId
+        ) {
+          return true;
+        }
+        if (
+          effAttendedOn &&
+          effStudentNorm &&
+          att.attendedOn === effAttendedOn &&
+          validateStudentDisplayName(att.studentName).normalized_name === effStudentNorm
+        ) {
+          return true;
+        }
+        return false;
+      });
+
+      if (matchedEntries.length === 0) continue;
+
+      if (teacherActor) {
+        const ownsAll = matchedEntries.every(
+          ([, att]) =>
+            att.recordedById === teacherActor.id ||
+            att.recordedByUsername === teacherActor.username,
+        );
+        if (!ownsAll) {
+          return { deleted: false, forbidden: true };
+        }
+      }
+
+      for (const [attKey] of matchedEntries) {
+        bucket.attendance.delete(attKey);
+        anyDeleted = true;
+      }
+      invalidateLeaderboardCaches(targetMosqueId);
     }
-    return deleted;
+
+    if (anyDeleted) {
+      persistMemoryStore();
+    }
+    return { deleted: anyDeleted };
   }
+
   try {
     const db = getDb();
-    const deleted = await db
-      .delete(attendance)
-      .where(and(eq(attendance.id, id), eq(attendance.mosqueId, mosqueId)))
-      .returning({ id: attendance.id });
-    if (deleted.length > 0) invalidateLeaderboardCaches(mosqueId);
-    return deleted.length > 0;
+    let anyDeleted = false;
+    for (const targetMosqueId of candidateMosqueIds) {
+      const idCandidates = [id, `${targetMosqueId}_${id}`];
+      const matchConds: SQL[] = [inArray(attendance.id, idCandidates)];
+      if (effAttendedOn && effStudentId) {
+        matchConds.push(
+          and(eq(attendance.attendedOn, effAttendedOn), eq(attendance.studentId, effStudentId))!,
+        );
+      }
+
+      let matchedRows = await db
+        .select({
+          id: attendance.id,
+          studentName: attendance.studentName,
+          attendedOn: attendance.attendedOn,
+          recordedById: attendance.recordedById,
+          recordedByUsername: attendance.recordedByUsername,
+        })
+        .from(attendance)
+        .where(and(eq(attendance.mosqueId, targetMosqueId), or(...matchConds)));
+
+      if (matchedRows.length === 0 && effAttendedOn && effStudentNorm) {
+        const dayRows = await db
+          .select({
+            id: attendance.id,
+            studentName: attendance.studentName,
+            attendedOn: attendance.attendedOn,
+            recordedById: attendance.recordedById,
+            recordedByUsername: attendance.recordedByUsername,
+          })
+          .from(attendance)
+          .where(
+            and(eq(attendance.mosqueId, targetMosqueId), eq(attendance.attendedOn, effAttendedOn)),
+          );
+        matchedRows = dayRows.filter(
+          (r) => validateStudentDisplayName(r.studentName).normalized_name === effStudentNorm,
+        );
+      }
+
+      if (matchedRows.length === 0) continue;
+
+      if (teacherActor) {
+        const ownsAll = matchedRows.every(
+          (r) =>
+            r.recordedById === teacherActor.id || r.recordedByUsername === teacherActor.username,
+        );
+        if (!ownsAll) {
+          return { deleted: false, forbidden: true };
+        }
+      }
+
+      const idsToDelete = matchedRows.map((r) => r.id);
+      const deleted = await db
+        .delete(attendance)
+        .where(and(eq(attendance.mosqueId, targetMosqueId), inArray(attendance.id, idsToDelete)))
+        .returning({ id: attendance.id });
+      if (deleted.length > 0) {
+        anyDeleted = true;
+        invalidateLeaderboardCaches(targetMosqueId);
+      }
+    }
+    return { deleted: anyDeleted };
   } catch (error) {
     console.error("Failed to delete attendance:", error);
     throw new Error("تعذّر إلغاء سجل الحضور", { cause: error });
   }
+}
+
+export async function deleteAttendance(
+  mosqueId: string,
+  id: string,
+  hints?: DeleteAttendanceHints,
+): Promise<boolean> {
+  const res = await deleteAttendanceAuthorized(mosqueId, id, hints);
+  return res.deleted;
 }
 
 export async function getResultsPublic(mosqueId: string): Promise<boolean> {

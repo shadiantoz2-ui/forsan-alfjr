@@ -1,5 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { canRoleEnterData, TEACHER_ENTRY_BLOCKED_MESSAGE } from "@/lib/firebase/domain";
+import { deleteStudentRest, extractBearerToken } from "@/lib/firebase/rest.server";
 import {
   resolveScopedMosqueId,
   resolveSession,
@@ -83,7 +84,6 @@ export const Route = createFileRoute("/api/students")({
         try {
           const session = await resolveSession(request);
           if (!session) return jsonError(401, "انتهت الجلسة، سجّل الدخول أولاً");
-          if (session.role !== "admin") return jsonError(403, "هذه العملية متاحة للمدير فقط");
 
           let body: Record<string, unknown>;
           try {
@@ -93,8 +93,14 @@ export const Route = createFileRoute("/api/students")({
           }
 
           const bodyMosqueId = typeof body["mosqueId"] === "string" ? body["mosqueId"] : null;
-          const scoped = await resolveScopedMosqueId(request, session, bodyMosqueId);
+          const scoped = await resolveScopedMosqueId(request, session, bodyMosqueId, {
+            allowFirestoreFallback: true,
+          });
           if (!scoped.ok) return jsonError(scoped.status, scoped.error);
+
+          if (!canRoleEnterData(session.role, await getTeacherEntryEnabled(scoped.mosqueId))) {
+            return jsonError(403, TEACHER_ENTRY_BLOCKED_MESSAGE);
+          }
 
           const id = typeof body["id"] === "string" ? body["id"].trim() : "";
           const fullName = typeof body["fullName"] === "string" ? body["fullName"] : "";
@@ -120,23 +126,51 @@ export const Route = createFileRoute("/api/students")({
           const url = new URL(request.url);
           let id = url.searchParams.get("id")?.trim() ?? "";
           let bodyMosqueId: string | null = null;
-          if (!id) {
-            try {
-              const body = (await request.json()) as Record<string, unknown>;
-              if (typeof body["id"] === "string") id = body["id"].trim();
-              if (typeof body["mosqueId"] === "string") bodyMosqueId = body["mosqueId"];
-            } catch {
-              /* ignore */
+          let fullName = url.searchParams.get("fullName")?.trim() ?? "";
+          let mosqueName = url.searchParams.get("mosqueName")?.trim() ?? "";
+          let mosqueSlug = url.searchParams.get("mosqueSlug")?.trim() ?? "";
+          try {
+            const body = (await request.json()) as Record<string, unknown>;
+            if (!id && typeof body["id"] === "string") id = body["id"].trim();
+            if (typeof body["mosqueId"] === "string") bodyMosqueId = body["mosqueId"];
+            if (!fullName && typeof body["fullName"] === "string")
+              fullName = body["fullName"].trim();
+            if (!mosqueName && typeof body["mosqueName"] === "string") {
+              mosqueName = body["mosqueName"].trim();
             }
+            if (!mosqueSlug && typeof body["mosqueSlug"] === "string") {
+              mosqueSlug = body["mosqueSlug"].trim();
+            }
+          } catch {
+            /* ignore */
           }
           if (!id) return jsonError(400, "معرّف الطالب مطلوب");
 
-          const scoped = await resolveScopedMosqueId(request, session, bodyMosqueId);
+          const scoped = await resolveScopedMosqueId(request, session, bodyMosqueId, {
+            mosqueName,
+            mosqueSlug,
+            allowFirestoreFallback: true,
+          });
           if (!scoped.ok) return jsonError(scoped.status, scoped.error);
 
-          const deleted = await deleteStudent(scoped.mosqueId, id);
-          if (!deleted) return jsonError(404, "الطالب غير موجود");
-          return Response.json({ ok: true });
+          const deletedInDb = await deleteStudent(scoped.mosqueId, id, {
+            fullName,
+            mosqueName,
+            mosqueSlug,
+          });
+
+          const skipFirestoreSync = request.headers.get("x-skip-firestore-sync") === "1";
+          const bearer = extractBearerToken(request);
+          const firestoreMosqueId = bodyMosqueId?.trim() || scoped.mosqueId;
+          let deletedInFirestore = false;
+          if (!skipFirestoreSync && bearer) {
+            deletedInFirestore = await deleteStudentRest(bearer, firestoreMosqueId, id);
+          }
+
+          if (!skipFirestoreSync && !deletedInDb && !deletedInFirestore) {
+            return jsonError(404, "الطالب غير موجود");
+          }
+          return Response.json({ ok: true, deleted: deletedInDb || deletedInFirestore });
         } catch (error) {
           console.error("DELETE /api/students error:", error);
           return jsonError(500, error instanceof Error ? error.message : "تعذّر حذف الطالب");

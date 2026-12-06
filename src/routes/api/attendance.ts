@@ -1,12 +1,18 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { canRoleEnterData, TEACHER_ENTRY_BLOCKED_MESSAGE } from "@/lib/firebase/domain";
 import {
+  deleteAttendanceRest,
+  extractBearerToken,
+  getTeacherEntryEnabledRest,
+} from "@/lib/firebase/rest.server";
+import {
+  mosqueExists,
   resolveScopedMosqueId,
   resolveSession,
   verifySameOriginMutation,
 } from "@/lib/server/auth.server";
 import {
-  deleteAttendance,
+  deleteAttendanceAuthorized,
   getTeacherEntryEnabled,
   importAttendanceFromExcel,
   listAllAttendance,
@@ -161,28 +167,95 @@ export const Route = createFileRoute("/api/attendance")({
         try {
           const session = await resolveSession(request);
           if (!session) return jsonError(401, "انتهت الجلسة، سجّل الدخول أولاً");
-          if (session.role !== "admin") return jsonError(403, "هذه العملية متاحة للمدير فقط");
 
           const url = new URL(request.url);
           let id = url.searchParams.get("id")?.trim() ?? "";
           let bodyMosqueId: string | null = null;
-          if (!id) {
-            try {
-              const body = (await request.json()) as Record<string, unknown>;
-              if (typeof body["id"] === "string") id = body["id"].trim();
-              if (typeof body["mosqueId"] === "string") bodyMosqueId = body["mosqueId"];
-            } catch {
-              /* ignore */
+          let homeMosqueId = url.searchParams.get("homeMosqueId")?.trim() ?? "";
+          let studentId = url.searchParams.get("studentId")?.trim() ?? "";
+          let studentName = url.searchParams.get("studentName")?.trim() ?? "";
+          let attendedOn = url.searchParams.get("attendedOn")?.trim() ?? "";
+          let mosqueName = url.searchParams.get("mosqueName")?.trim() ?? "";
+          let mosqueSlug = url.searchParams.get("mosqueSlug")?.trim() ?? "";
+          try {
+            const body = (await request.json()) as Record<string, unknown>;
+            if (!id && typeof body["id"] === "string") id = body["id"].trim();
+            if (typeof body["mosqueId"] === "string") bodyMosqueId = body["mosqueId"];
+            if (!homeMosqueId && typeof body["homeMosqueId"] === "string") {
+              homeMosqueId = body["homeMosqueId"].trim();
             }
+            if (!studentId && typeof body["studentId"] === "string") {
+              studentId = body["studentId"].trim();
+            }
+            if (!studentName && typeof body["studentName"] === "string") {
+              studentName = body["studentName"].trim();
+            }
+            if (!attendedOn && typeof body["attendedOn"] === "string") {
+              attendedOn = body["attendedOn"].trim();
+            }
+            if (!mosqueName && typeof body["mosqueName"] === "string") {
+              mosqueName = body["mosqueName"].trim();
+            }
+            if (!mosqueSlug && typeof body["mosqueSlug"] === "string") {
+              mosqueSlug = body["mosqueSlug"].trim();
+            }
+          } catch {
+            /* ignore */
           }
           if (!id) return jsonError(400, "معرّف السجل مطلوب");
 
-          const scoped = await resolveScopedMosqueId(request, session, bodyMosqueId);
+          const scoped = await resolveScopedMosqueId(request, session, bodyMosqueId, {
+            mosqueName,
+            mosqueSlug,
+            allowFirestoreFallback: true,
+          });
           if (!scoped.ok) return jsonError(scoped.status, scoped.error);
 
-          const deleted = await deleteAttendance(scoped.mosqueId, id);
-          if (!deleted) return jsonError(404, "السجل غير موجود");
-          return Response.json({ ok: true });
+          const bearer = extractBearerToken(request);
+          const skipFirestoreSync = request.headers.get("x-skip-firestore-sync") === "1";
+          if (session.role !== "admin") {
+            const localExists = await mosqueExists(scoped.mosqueId);
+            const teacherEntryOpen =
+              bearer && (skipFirestoreSync || !localExists)
+                ? await getTeacherEntryEnabledRest(bearer, bodyMosqueId?.trim() || scoped.mosqueId)
+                : localExists
+                  ? await getTeacherEntryEnabled(scoped.mosqueId)
+                  : true;
+            if (!canRoleEnterData(session.role, teacherEntryOpen)) {
+              return jsonError(403, TEACHER_ENTRY_BLOCKED_MESSAGE);
+            }
+          }
+
+          const dbRes = await deleteAttendanceAuthorized(
+            scoped.mosqueId,
+            id,
+            {
+              homeMosqueId,
+              studentId,
+              studentName,
+              attendedOn,
+              mosqueName,
+              mosqueSlug,
+            },
+            session.role === "admin" ? undefined : { id: session.id, username: session.username },
+          );
+          if (dbRes.forbidden) {
+            return jsonError(403, "لا يمكنك إلغاء حضور سجّله شخص آخر");
+          }
+
+          const firestoreMosqueId = bodyMosqueId?.trim() || scoped.mosqueId;
+          let deletedInFirestore = false;
+          if (!skipFirestoreSync && bearer) {
+            deletedInFirestore = await deleteAttendanceRest(bearer, firestoreMosqueId, id, {
+              studentId,
+              attendedOn,
+            });
+          }
+
+          if (!skipFirestoreSync && !dbRes.deleted && !deletedInFirestore) {
+            return jsonError(404, "السجل غير موجود");
+          }
+          return Response.json({ ok: true, deleted: dbRes.deleted || deletedInFirestore });
         } catch (error) {
           console.error("DELETE /api/attendance error:", error);
           return jsonError(500, error instanceof Error ? error.message : "تعذّر إلغاء الحضور");
