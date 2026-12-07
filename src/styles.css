@@ -14,6 +14,7 @@
 
 @theme inline {
   --font-display: "Reem Kufi", "IBM Plex Sans Arabic", sans-serif;
+  --font-alexandria: "Alexandria", "IBM Plex Sans Arabic", sans-serif;
   --font-sans: "IBM Plex Sans Arabic", system-ui, sans-serif;
 
   --radius-sm: calc(var(--radius) - 4px);
@@ -157,6 +158,10 @@
 
 @utility font-display {
   font-family: var(--font-display);
+}
+
+@utility font-alexandria {
+  font-family: var(--font-alexandria);
 }
 
 @utility bg-gradient-gold {

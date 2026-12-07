@@ -802,7 +802,7 @@ export function VoiceNamePicker({
                       className="h-7 rounded-lg px-2.5 text-xs"
                       onClick={() => void registerName(phase.heard)}
                     >
-                      <UserPlus className="size-3.5" /> إضافة
+                      <UserPlus className="size-3.5" /> إضافة جديدة
                     </Button>
                     <Button
                       type="button"
@@ -862,31 +862,29 @@ export function VoiceNamePicker({
                 </form>
               )}
 
-              <div className="mx-auto mt-6 max-w-md rounded-3xl border border-primary/40 bg-primary/10 p-6">
+              <div className="relative mx-auto mt-6 max-w-md rounded-3xl border border-primary/40 bg-primary/10 p-6">
+                {onRename && phase.matches[0] && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const currentStudent = phase.matches[0]?.item;
+                      if (!currentStudent) return;
+                      setEditingHeard(false);
+                      setMatchedEditName(currentStudent.full_name);
+                      setMatchedEditError("");
+                      setEditingMatched((v) => !v);
+                    }}
+                    aria-label="تعديل اسم الطالب"
+                    title="تعديل اسم الطالب"
+                    className="absolute top-3.5 left-3.5 grid size-9 shrink-0 cursor-pointer place-items-center rounded-full border border-primary/40 bg-background/60 text-primary transition-colors hover:border-primary hover:bg-primary/15 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+                  >
+                    <Pencil className="size-4" />
+                  </button>
+                )}
                 <p className="text-sm text-muted-foreground">هل أنت</p>
-                <div className="mt-2 flex items-center justify-center gap-2.5">
-                  <p className="font-display text-3xl text-gradient-gold md:text-4xl">
-                    {phase.matches[0]?.item.full_name}
-                  </p>
-                  {onRename && phase.matches[0] && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const currentStudent = phase.matches[0]?.item;
-                        if (!currentStudent) return;
-                        setEditingHeard(false);
-                        setMatchedEditName(currentStudent.full_name);
-                        setMatchedEditError("");
-                        setEditingMatched((v) => !v);
-                      }}
-                      aria-label="تعديل اسم الطالب"
-                      title="تعديل اسم الطالب"
-                      className="grid size-9 shrink-0 cursor-pointer place-items-center rounded-full border border-primary/40 bg-background/60 text-primary transition-colors hover:border-primary hover:bg-primary/15 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
-                    >
-                      <Pencil className="size-4" />
-                    </button>
-                  )}
-                </div>
+                <p className="font-alexandria mt-2 text-xl font-bold text-gradient-gold md:text-2xl">
+                  {phase.matches[0]?.item.full_name}
+                </p>
                 {phase.matches[0]?.item.homeMosqueName &&
                   currentMosqueId &&
                   phase.matches[0]?.item.homeMosqueId !== currentMosqueId && (
@@ -958,7 +956,7 @@ export function VoiceNamePicker({
                   size="xl"
                   onClick={() => phase.matches[0] && confirm(phase.matches[0].item)}
                 >
-                  <Check className="size-5" /> تم
+                  <Check className="size-5" /> تسجيل الحضور
                 </Button>
                 <Button variant="glass" size="xl" onClick={reset}>
                   <RotateCcw className="size-5" /> إعادة

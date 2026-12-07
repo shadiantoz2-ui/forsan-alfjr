@@ -174,9 +174,12 @@ describe("VoiceNamePicker", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "بحث" }));
 
-    expect(screen.getByText("عدي علاوي")).toBeInTheDocument();
+    const matchedHeading = screen.getByText("عدي علاوي");
+    expect(matchedHeading).toBeInTheDocument();
+    expect(matchedHeading.className).toContain("font-alexandria");
+    expect(screen.getByRole("button", { name: "تسجيل الحضور" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "تعديل" })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "إضافة" }));
+    fireEvent.click(screen.getByRole("button", { name: "إضافة جديدة" }));
 
     await waitFor(() => {
       expect(onRegister).toHaveBeenCalledWith("عدي علوى");
@@ -395,6 +398,9 @@ describe("VoiceNamePicker", () => {
     expect(screen.getByText("خالد سعد القحطاني")).toBeInTheDocument();
     const editBtn = screen.getByRole("button", { name: "تعديل اسم الطالب" });
     expect(editBtn.className).toContain("rounded-full");
+    expect(editBtn.className).toContain("absolute");
+    expect(editBtn.className).toContain("top-3.5");
+    expect(editBtn.className).toContain("left-3.5");
 
     fireEvent.click(editBtn);
     const editInput = screen.getByLabelText("تعديل اسم الطالب المسجل");
