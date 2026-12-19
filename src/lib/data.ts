@@ -37,16 +37,19 @@ import {
   listPublicMosquesFirestore,
   listStaffAccountsFirestore,
   listTeacherDayRecordingsFirestore,
+  mergeStudentsFirestore,
   recordAttendanceBulkFirestore,
   recordAttendanceFirestore,
   recordStudentPastDatesFirestore,
   renameStudentFirestore,
+  setAllMosquesResultsPublicFirestore,
   setMosqueSettingsFirestore,
+  setStudentHiddenFromPublicFirestore,
   updateMosqueFirestore,
   updateStaffAccountFirestore,
   type DayRow,
 } from "./firebase/firestore-api";
-import { getActiveMosqueId, setActiveMosqueId } from "./mosque-context";
+import { getActiveMosqueId, isAllMosquesId, setActiveMosqueId } from "./mosque-context";
 import type {
   AttendanceRow,
   Mosque,
@@ -73,7 +76,9 @@ export type AuthStateResponse = {
 };
 
 function resolveClientMosqueId(mosqueIdOverride?: string | null): string | null {
-  return mosqueIdOverride ?? getActiveMosqueId();
+  const candidate = mosqueIdOverride ?? getActiveMosqueId();
+  if (!candidate || isAllMosquesId(candidate)) return null;
+  return candidate;
 }
 
 function requireClientMosqueId(mosqueIdOverride?: string | null): string {
@@ -289,16 +294,24 @@ export const studentsQuery = (mosqueIdOverride?: string | null) => {
       const targetId = requireClientMosqueId(mosqueId);
       return fetchStudentsFirestore(targetId);
     },
-    staleTime: 180_000,
+    staleTime: 300_000,
   });
 };
 
-export const sharedStudentsQuery = (mosqueIdOverride?: string | null) => {
+export const sharedStudentsQuery = (
+  mosqueIdOverride?: string | null,
+  options?: { includeHiddenStatus?: boolean },
+) => {
   const mosqueId = resolveClientMosqueId(mosqueIdOverride);
+  const includeHiddenStatus = options?.includeHiddenStatus === true;
   return queryOptions({
-    queryKey: ["shared-students"],
-    queryFn: (): Promise<Student[]> => fetchSharedStudentsFirestore(mosqueId),
-    staleTime: 180_000,
+    queryKey: includeHiddenStatus ? ["shared-students", "with-hidden"] : ["shared-students"],
+    queryFn: (): Promise<Student[]> =>
+      fetchSharedStudentsFirestore(
+        mosqueId,
+        includeHiddenStatus ? { includeHiddenStatus } : undefined,
+      ),
+    staleTime: 300_000,
   });
 };
 
@@ -345,6 +358,10 @@ export async function setResultsPublic(value: boolean) {
   await setMosqueSettingsFirestore(mosqueId, { results_public: value });
 }
 
+export async function setAllMosquesResultsPublic(value: boolean) {
+  return setAllMosquesResultsPublicFirestore(value);
+}
+
 export async function setTeacherEntryEnabledApi(value: boolean) {
   const mosqueId = requireClientMosqueId();
   await setMosqueSettingsFirestore(mosqueId, { teacher_entry_enabled: value });
@@ -352,12 +369,13 @@ export async function setTeacherEntryEnabledApi(value: boolean) {
 
 export async function addStudent(
   rawName: string,
+  mosqueIdOverride?: string | null,
 ): Promise<
   | { status: "created"; student: Student }
   | { status: "duplicate"; existing: string; student: Student | null }
   | { status: "invalid" }
 > {
-  const mosqueId = requireClientMosqueId();
+  const mosqueId = requireClientMosqueId(mosqueIdOverride);
   return addStudentFirestore(mosqueId, rawName);
 }
 
@@ -376,8 +394,9 @@ export async function addStudentAndRecordAttendance(
 
 export async function addStudentsBulk(
   names: readonly string[],
+  mosqueIdOverride?: string | null,
 ): Promise<{ created: Student[]; duplicates: string[] }> {
-  const mosqueId = requireClientMosqueId();
+  const mosqueId = requireClientMosqueId(mosqueIdOverride);
   return addStudentsBulkFirestore(mosqueId, names);
 }
 
@@ -396,27 +415,47 @@ export async function renameStudent(
   id: string,
   rawName: string,
   mosqueIdOverride?: string | null,
+  qc?: QueryClient,
 ): Promise<RenameResult> {
   const mosqueId = requireClientMosqueId(mosqueIdOverride);
-  return renameStudentFirestore(mosqueId, id, rawName);
+  return renameStudentFirestore(mosqueId, id, rawName, qc);
 }
 
-export async function deleteStudent(id: string) {
-  const mosqueId = requireClientMosqueId();
+export async function deleteStudent(id: string, mosqueIdOverride?: string | null) {
+  const mosqueId = requireClientMosqueId(mosqueIdOverride);
   await deleteStudentFirestore(mosqueId, id);
+}
+
+export async function setStudentHiddenFromPublic(
+  id: string,
+  hidden: boolean,
+  mosqueIdOverride?: string | null,
+  qc?: QueryClient,
+): Promise<{ persistedInFirestore: boolean }> {
+  const mosqueId = requireClientMosqueId(mosqueIdOverride);
+  return setStudentHiddenFromPublicFirestore(mosqueId, id, hidden, qc);
+}
+
+export async function mergeStudents(
+  qc: QueryClient,
+  input: {
+    targetStudent: { id: string; mosqueId: string; full_name: string; created_at?: string };
+    sourceStudents: ReadonlyArray<{ id: string; mosqueId: string; full_name: string }>;
+    targetName: string;
+  },
+) {
+  return mergeStudentsFirestore(qc, input);
 }
 
 export async function recordAttendance(
   qc: QueryClient,
   student: Student,
   date: string,
+  mosqueIdOverride?: string | null,
 ): Promise<"recorded" | "duplicate"> {
-  const mosqueId = requireClientMosqueId();
+  const mosqueId = requireClientMosqueId(mosqueIdOverride);
   const status = await recordAttendanceFirestore(qc, mosqueId, student, date);
 
-  // attendance & my-day-recordings were already optimistically updated inside recordAttendanceFirestore
-  void qc.invalidateQueries({ queryKey: ["attendance"], refetchType: "none" });
-  void qc.invalidateQueries({ queryKey: ["my-day-recordings"], refetchType: "none" });
   void qc.invalidateQueries({ queryKey: ["student-attendance"], refetchType: "inactive" });
   void qc.invalidateQueries({ queryKey: ["public-results"], refetchType: "inactive" });
   void qc.invalidateQueries({ queryKey: ["platform-overview"], refetchType: "inactive" });
@@ -427,8 +466,9 @@ export async function recordAttendanceBulk(
   qc: QueryClient,
   studentIds: string[],
   date: string,
+  mosqueIdOverride?: string | null,
 ): Promise<{ recorded: number; skipped: number }> {
-  const mosqueId = requireClientMosqueId();
+  const mosqueId = requireClientMosqueId(mosqueIdOverride);
   const res = await recordAttendanceBulkFirestore(qc, mosqueId, studentIds, date);
   void qc.invalidateQueries({ queryKey: ["attendance"] });
   void qc.invalidateQueries({ queryKey: ["my-day-recordings"] });
@@ -438,13 +478,14 @@ export async function recordAttendanceBulk(
   return res;
 }
 
-export async function deleteAttendance(id: string, qc?: QueryClient) {
-  const mosqueId = requireClientMosqueId();
+export async function deleteAttendance(
+  id: string,
+  qc?: QueryClient,
+  mosqueIdOverride?: string | null,
+) {
+  const mosqueId = requireClientMosqueId(mosqueIdOverride);
   await deleteAttendanceFirestore(mosqueId, id, qc);
   if (qc) {
-    // attendance & my-day-recordings were already optimistically filtered inside deleteAttendanceFirestore
-    void qc.invalidateQueries({ queryKey: ["attendance"], refetchType: "none" });
-    void qc.invalidateQueries({ queryKey: ["my-day-recordings"], refetchType: "none" });
     void qc.invalidateQueries({ queryKey: ["student-attendance"], refetchType: "inactive" });
     void qc.invalidateQueries({ queryKey: ["public-results"], refetchType: "inactive" });
     void qc.invalidateQueries({ queryKey: ["platform-overview"], refetchType: "inactive" });
@@ -461,8 +502,9 @@ export async function recordStudentPastDates(
   student: Student,
   dates: readonly string[],
   maxDate: string,
+  mosqueIdOverride?: string | null,
 ): Promise<{ recorded: number; skipped: number }> {
-  const mosqueId = requireClientMosqueId();
+  const mosqueId = requireClientMosqueId(mosqueIdOverride);
   const res = await recordStudentPastDatesFirestore(mosqueId, student, dates, maxDate);
   void qc.invalidateQueries({ queryKey: ["attendance"] });
   void qc.invalidateQueries({ queryKey: ["student-attendance"] });

@@ -274,6 +274,10 @@
           "maxLength": 120,
           "description": "Normalized Arabic name used for duplicate prevention and fuzzy matching"
         },
+        "hidden_from_public": {
+          "type": "boolean",
+          "description": "When true, excludes the student from the public mosque leaderboard and labels them as معلم in Excel exports"
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",

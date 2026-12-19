@@ -5,6 +5,7 @@ import { Download, Loader2, Lock, Sunrise, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { AppShell } from "@/components/AppShell";
 import { NoMosqueSelectedCard } from "@/components/NoMosqueSelectedCard";
+import { SelectMosquePromptCard } from "@/components/SelectMosquePromptCard";
 import { VoiceNamePicker } from "@/components/VoiceNamePicker";
 import { Button } from "@/components/ui/button";
 import { ApiError } from "@/lib/api-client";
@@ -17,9 +18,15 @@ import {
   recordAttendance,
   renameStudent,
   sharedStudentsQuery,
+  studentsQuery,
   teacherEntryQuery,
 } from "@/lib/data";
-import { getActiveMosqueId, useActiveMosqueId } from "@/lib/mosque-context";
+import {
+  getActiveMosqueId,
+  isAllMosquesId,
+  resolveSpecificMosqueId,
+  useActiveMosqueId,
+} from "@/lib/mosque-context";
 import type { Student } from "@/lib/types";
 
 export const Route = createFileRoute("/_authenticated/checkin")({
@@ -37,14 +44,14 @@ export const Route = createFileRoute("/_authenticated/checkin")({
     ],
   }),
   loader: ({ context }) => {
-    const mId = getActiveMosqueId() ?? context.mosqueId;
+    const mId = resolveSpecificMosqueId(getActiveMosqueId() ?? context.mosqueId);
     if (!mId) return;
     if (context.role === "admin") {
       void context.queryClient.prefetchQuery(dayAttendanceQuery(localDateKey(), mId));
     } else {
       void context.queryClient.prefetchQuery(teacherEntryQuery(mId));
     }
-    void context.queryClient.prefetchQuery(sharedStudentsQuery(mId));
+    void context.queryClient.prefetchQuery(studentsQuery(mId));
   },
   component: CheckIn,
 });
@@ -67,10 +74,16 @@ function CheckIn() {
     mosqueName,
     mosqueLogoUrl,
   } = Route.useRouteContext();
-  const activeMosqueId = useActiveMosqueId() ?? contextMosqueId;
+  const rawActiveMosqueId = useActiveMosqueId() ?? contextMosqueId;
+  const isAllMosques = isPrimaryAdmin && isAllMosquesId(rawActiveMosqueId);
+  const activeMosqueId = resolveSpecificMosqueId(rawActiveMosqueId);
+  const localStudentsResult = useQuery({
+    ...studentsQuery(activeMosqueId),
+    enabled: Boolean(activeMosqueId),
+  });
   const studentsResult = useQuery({
     ...sharedStudentsQuery(activeMosqueId),
-    enabled: Boolean(activeMosqueId),
+    enabled: Boolean(activeMosqueId) && !localStudentsResult.isLoading,
   });
   const entrySetting = useQuery({
     ...teacherEntryQuery(activeMosqueId),
@@ -79,8 +92,11 @@ function CheckIn() {
   const today = useToday();
   const qc = useQueryClient();
 
-  const students = studentsResult.data ?? [];
-  const showWelcome = role === "teacher" || (role === "admin" && Boolean(userName));
+  const students = studentsResult.data ?? localStudentsResult.data ?? [];
+  const studentsLoading =
+    !studentsResult.data &&
+    !localStudentsResult.data &&
+    (studentsResult.isLoading || localStudentsResult.isLoading);
   const teacherEntryBlocked =
     role === "teacher" && entrySetting.data?.teacher_entry_enabled === false;
 
@@ -89,27 +105,23 @@ function CheckIn() {
       role={role}
       userName={userName}
       isPrimaryAdmin={isPrimaryAdmin}
-      mosqueId={activeMosqueId}
+      mosqueId={rawActiveMosqueId}
       mosqueName={isPrimaryAdmin ? null : mosqueName}
       mosqueLogoUrl={isPrimaryAdmin ? null : mosqueLogoUrl}
+      hideMosqueTitle
     >
-      {!activeMosqueId ? (
+      {isAllMosques ? (
+        <SelectMosquePromptCard description="تسجيل الحضور بالصوت يتم داخل مسجد محدد. اختر أحد المساجد أدناه لبدء التسجيل." />
+      ) : !activeMosqueId ? (
         <NoMosqueSelectedCard />
       ) : (
         <>
-          {showWelcome && (
-            <div className="mb-5 rounded-3xl border border-primary/30 bg-primary/10 px-5 py-3.5 text-center surface">
-              <p className="font-display text-xl text-gradient-gold md:text-2xl">
-                {userName ? `أهلاً وسهلاً بالأستاذ ${userName}` : "أهلاً وسهلاً بالأستاذ"}
-              </p>
-            </div>
-          )}
           <div className="mb-5 flex items-center justify-center gap-2 text-muted-foreground">
             <Sunrise className="size-5 text-dawn" />
             <span className="text-base">{formatDateLong(today)}</span>
           </div>
 
-          {studentsResult.isLoading ? (
+          {studentsLoading ? (
             <div className="h-48 animate-pulse rounded-[2rem] surface" />
           ) : teacherEntryBlocked ? (
             <div
@@ -147,14 +159,6 @@ function CheckIn() {
                 try {
                   const date = localDateKey();
                   const res = await addStudentAndRecordAttendance(qc, name, date);
-                  // students, attendance & my-day-recordings were optimistically updated in cache
-                  void qc.invalidateQueries({ queryKey: ["students"], refetchType: "none" });
-                  void qc.invalidateQueries({ queryKey: ["shared-students"], refetchType: "none" });
-                  void qc.invalidateQueries({ queryKey: ["attendance"], refetchType: "none" });
-                  void qc.invalidateQueries({
-                    queryKey: ["my-day-recordings"],
-                    refetchType: "none",
-                  });
                   void qc.invalidateQueries({
                     queryKey: ["public-results"],
                     refetchType: "inactive",
@@ -187,29 +191,13 @@ function CheckIn() {
                   );
                 }
                 try {
-                  const res = await renameStudent(student.id, newName, targetMosqueId);
+                  const res = await renameStudent(student.id, newName, targetMosqueId, qc);
                   if (res.status === "renamed") {
                     const updatedName = res.full_name ?? newName;
-                    qc.setQueryData<Student[]>(["students", targetMosqueId], (old) =>
-                      old
-                        ?.map((item) =>
-                          item.id === student.id ? { ...item, full_name: updatedName } : item,
-                        )
-                        .sort((a, b) => a.full_name.localeCompare(b.full_name, "ar")),
-                    );
-                    qc.setQueryData<Student[]>(["shared-students"], (old) =>
-                      old
-                        ?.map((item) =>
-                          item.id === student.id ? { ...item, full_name: updatedName } : item,
-                        )
-                        .sort((a, b) => a.full_name.localeCompare(b.full_name, "ar")),
-                    );
-                    void qc.invalidateQueries({ queryKey: ["students"], refetchType: "none" });
                     void qc.invalidateQueries({
-                      queryKey: ["shared-students"],
-                      refetchType: "none",
+                      queryKey: ["student-attendance", targetMosqueId, student.id],
+                      refetchType: "inactive",
                     });
-                    void qc.invalidateQueries({ queryKey: ["attendance"], refetchType: "none" });
                     void qc.invalidateQueries({
                       queryKey: ["public-results"],
                       refetchType: "inactive",
@@ -285,10 +273,18 @@ function TeacherTodayList({
     setDownloading(true);
     try {
       const { downloadAttendanceExcel } = await import("@/lib/export-excel");
+      const cachedStudents =
+        qc.getQueryData<Student[]>(studentsQuery(mosqueId).queryKey) ??
+        qc.getQueryData<Student[]>(["shared-students"]) ??
+        (await qc.ensureQueryData(studentsQuery(mosqueId)).catch(() => []));
+      const hiddenById = new Set(
+        cachedStudents.filter((s) => s.hidden_from_public).map((s) => s.id),
+      );
       const students = data.map((r) => ({
         id: r.studentId,
         full_name: r.studentName,
         created_at: r.recordedAt,
+        ...(hiddenById.has(r.studentId) ? { hidden_from_public: true } : {}),
       }));
       const attendance = data.map((r) => ({
         id: r.id,
@@ -306,7 +302,7 @@ function TeacherTodayList({
   };
 
   return (
-    <section className="mt-8 rounded-[2rem] p-6 surface">
+    <section className="mt-8 overflow-hidden rounded-[2rem] p-4 surface sm:p-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="font-display flex items-center gap-2 text-xl text-foreground">
@@ -340,11 +336,11 @@ function TeacherTodayList({
       ) : data.length === 0 ? (
         <p className="mt-4 text-center text-muted-foreground">لم تسجّل أي طالب بحسابك اليوم بعد</p>
       ) : (
-        <ul className="mt-4 grid gap-2 sm:grid-cols-2">
+        <ul className="mt-4 grid grid-cols-1 gap-2 sm:grid-cols-2">
           {data.map((r, i) => (
             <li
               key={r.id}
-              className="flex animate-rise items-center gap-3 rounded-2xl bg-secondary/50 px-4 py-3"
+              className="flex min-w-0 max-w-full animate-rise items-center gap-2 rounded-2xl bg-secondary/50 px-3 py-2.5 sm:gap-3 sm:px-4 sm:py-3"
             >
               <span className="grid size-7 shrink-0 place-items-center rounded-full bg-primary/15 text-xs font-bold text-primary tabular-nums">
                 {data.length - i}
@@ -355,7 +351,7 @@ function TeacherTodayList({
                   <span className="ms-1.5 text-xs text-muted-foreground">({r.homeMosqueName})</span>
                 ) : null}
               </span>
-              <span className="text-xs text-muted-foreground tabular-nums" dir="ltr">
+              <span className="shrink-0 text-xs text-muted-foreground tabular-nums" dir="ltr">
                 {new Date(r.recordedAt).toLocaleTimeString("en-GB", {
                   hour: "2-digit",
                   minute: "2-digit",
@@ -406,7 +402,7 @@ function TodayList({ date, mosqueId }: { date: string; mosqueId: string }) {
   };
 
   return (
-    <section className="mt-8 rounded-[2rem] p-6 surface">
+    <section className="mt-8 overflow-hidden rounded-[2rem] p-4 surface sm:p-6">
       <div className="flex items-center justify-between">
         <h2 className="font-display flex items-center gap-2 text-xl text-foreground">
           حضور اليوم
@@ -426,11 +422,11 @@ function TodayList({ date, mosqueId }: { date: string; mosqueId: string }) {
           لم يُسجَّل أحد بعد. كن أول فرسان الفجر اليوم 🌅
         </p>
       ) : (
-        <ul className="mt-4 grid gap-2 sm:grid-cols-2">
+        <ul className="mt-4 grid grid-cols-1 gap-2 sm:grid-cols-2">
           {data.map((r, i) => (
             <li
               key={r.id}
-              className="flex animate-rise items-center gap-3 rounded-2xl bg-secondary/50 px-4 py-3"
+              className="flex min-w-0 max-w-full animate-rise items-center gap-2 rounded-2xl bg-secondary/50 px-3 py-2.5 sm:gap-3 sm:px-4 sm:py-3"
             >
               <span className="grid size-7 shrink-0 place-items-center rounded-full bg-primary/15 text-xs font-bold text-primary tabular-nums">
                 {data.length - i}
@@ -443,7 +439,7 @@ function TodayList({ date, mosqueId }: { date: string; mosqueId: string }) {
                   </span>
                 ) : null}
               </span>
-              <span className="text-xs text-muted-foreground tabular-nums" dir="ltr">
+              <span className="shrink-0 text-xs text-muted-foreground tabular-nums" dir="ltr">
                 {new Date(r.created_at).toLocaleTimeString("en-GB", {
                   hour: "2-digit",
                   minute: "2-digit",

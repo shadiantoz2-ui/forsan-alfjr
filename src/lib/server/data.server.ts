@@ -28,6 +28,7 @@ import {
   mosques,
   staffAccounts,
   students,
+  systemConfig,
 } from "../../db/schema.ts";
 import { clearSessionUserCache, findLocalMosqueIdByHints } from "./auth.server.ts";
 import { ensureInitialDataSeeded, ensureMosqueDefaultSettings, getDb } from "./db.server.ts";
@@ -53,6 +54,109 @@ function invalidateLeaderboardCaches(mosqueId?: string) {
     leaderboardCache.delete(mosqueId);
   } else {
     leaderboardCache.clear();
+  }
+}
+
+function hiddenPublicStudentsKey(mosqueId: string): string {
+  return `hidden_public_student_ids:${mosqueId}`;
+}
+
+function parseHiddenStudentIds(raw: string | undefined | null): Set<string> {
+  if (!raw) return new Set();
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(
+      parsed.filter((id): id is string => typeof id === "string" && id.trim().length > 0),
+    );
+  } catch {
+    return new Set();
+  }
+}
+
+export async function getHiddenPublicStudentIds(mosqueId: string): Promise<Set<string>> {
+  const cleanMosqueId = mosqueId.trim();
+  if (!cleanMosqueId) return new Set();
+  await ensureInitialDataSeeded();
+  const key = hiddenPublicStudentsKey(cleanMosqueId);
+  if (!isDatabaseConfigured()) {
+    const mem = getMemoryStore();
+    return parseHiddenStudentIds(mem.systemConfig.get(key));
+  }
+  try {
+    const db = getDb();
+    const rows = await db
+      .select({ value: systemConfig.value })
+      .from(systemConfig)
+      .where(eq(systemConfig.key, key))
+      .limit(1);
+    return parseHiddenStudentIds(rows[0]?.value);
+  } catch (error) {
+    console.error("Failed to read hidden public students:", error);
+    return new Set();
+  }
+}
+
+async function writeHiddenPublicStudentIds(mosqueId: string, ids: Set<string>): Promise<void> {
+  const cleanMosqueId = mosqueId.trim();
+  if (!cleanMosqueId) return;
+  const key = hiddenPublicStudentsKey(cleanMosqueId);
+  const sorted = Array.from(ids).sort();
+  if (!isDatabaseConfigured()) {
+    const mem = getMemoryStore();
+    if (sorted.length === 0) {
+      mem.systemConfig.delete(key);
+    } else {
+      mem.systemConfig.set(key, JSON.stringify(sorted));
+    }
+    persistMemoryStore();
+    invalidateLeaderboardCaches(cleanMosqueId);
+    return;
+  }
+  const db = getDb();
+  if (sorted.length === 0) {
+    await db.delete(systemConfig).where(eq(systemConfig.key, key));
+  } else {
+    const value = JSON.stringify(sorted);
+    await db.insert(systemConfig).values({ key, value }).onConflictDoUpdate({
+      target: systemConfig.key,
+      set: { value },
+    });
+  }
+  invalidateLeaderboardCaches(cleanMosqueId);
+}
+
+export async function setStudentHiddenFromPublic(
+  mosqueId: string,
+  studentId: string,
+  hidden: boolean,
+): Promise<Set<string>> {
+  const cleanStudentId = studentId.trim();
+  if (!cleanStudentId) {
+    throw new Error("معرّف الطالب مطلوب");
+  }
+  const current = await getHiddenPublicStudentIds(mosqueId);
+  if (hidden) {
+    current.add(cleanStudentId);
+  } else {
+    current.delete(cleanStudentId);
+  }
+  await writeHiddenPublicStudentIds(mosqueId, current);
+  return current;
+}
+
+async function pruneHiddenPublicStudentIds(
+  mosqueId: string,
+  removedIds: ReadonlyArray<string>,
+): Promise<void> {
+  if (removedIds.length === 0) return;
+  const current = await getHiddenPublicStudentIds(mosqueId);
+  let changed = false;
+  for (const id of removedIds) {
+    if (current.delete(id)) changed = true;
+  }
+  if (changed) {
+    await writeHiddenPublicStudentIds(mosqueId, current);
   }
 }
 
@@ -749,6 +853,7 @@ export async function exportUnifiedMosquesDatabase(): Promise<{
 export async function listStudents(mosqueId: string): Promise<Student[]> {
   return dataSf.run(`students:list:${mosqueId}`, async () => {
     await ensureInitialDataSeeded();
+    const hiddenSet = await getHiddenPublicStudentIds(mosqueId);
     if (!isDatabaseConfigured()) {
       const bucket = getMosqueDatabase(getMemoryStore(), mosqueId);
       return Array.from(bucket.students.values())
@@ -756,6 +861,7 @@ export async function listStudents(mosqueId: string): Promise<Student[]> {
           id: s.id,
           full_name: s.fullName,
           created_at: s.createdAt,
+          ...(hiddenSet.has(s.id) ? { hidden_from_public: true } : {}),
         }))
         .sort((a, b) => a.full_name.localeCompare(b.full_name, "ar"));
     }
@@ -769,7 +875,12 @@ export async function listStudents(mosqueId: string): Promise<Student[]> {
         })
         .from(students)
         .where(eq(students.mosqueId, mosqueId));
-      return rows.sort((a, b) => a.full_name.localeCompare(b.full_name, "ar"));
+      return rows
+        .map((s) => ({
+          ...s,
+          ...(hiddenSet.has(s.id) ? { hidden_from_public: true } : {}),
+        }))
+        .sort((a, b) => a.full_name.localeCompare(b.full_name, "ar"));
     } catch (error) {
       console.error("Failed to list students:", error);
       throw new Error("تعذّر تحميل قائمة الطلاب", { cause: error });
@@ -1078,6 +1189,7 @@ export async function deleteStudent(
       }
     }
     persistMemoryStore();
+    await pruneHiddenPublicStudentIds(targetMosqueId, Array.from(targetIds));
     invalidateLeaderboardCaches(targetMosqueId);
     return true;
   }
@@ -1091,11 +1203,359 @@ export async function deleteStudent(
       .delete(students)
       .where(and(eq(students.mosqueId, targetMosqueId), matchCond))
       .returning({ id: students.id });
-    if (deleted.length > 0) invalidateLeaderboardCaches(targetMosqueId);
+    if (deleted.length > 0) {
+      await pruneHiddenPublicStudentIds(
+        targetMosqueId,
+        deleted.map((d) => d.id),
+      );
+      invalidateLeaderboardCaches(targetMosqueId);
+    }
     return deleted.length > 0;
   } catch (error) {
     console.error("Failed to delete student:", error);
     throw new Error("تعذّر حذف الطالب", { cause: error });
+  }
+}
+
+export async function mergeStudentsInDb(input: {
+  targetMosqueId: string;
+  targetMosqueName?: string;
+  targetMosqueSlug?: string;
+  targetStudentId: string;
+  targetName: string;
+  sourceStudents: ReadonlyArray<{ id: string; mosqueId?: string }>;
+  migratedAttendance?: ReadonlyArray<{
+    attendedOn: string;
+    recordedMosqueId?: string;
+    recordedById?: string;
+    recordedByName?: string;
+    recordedByUsername?: string;
+    createdAt?: string;
+  }>;
+  actor: StaffSessionUser;
+  allowMissingLocal?: boolean;
+}): Promise<
+  | {
+      ok: true;
+      mergedCount: number;
+      migratedAttendanceCount: number;
+      targetStudent: Student | null;
+    }
+  | { ok: false; status: number; error: string }
+> {
+  if (!input.actor.isPrimaryAdmin) {
+    return { ok: false, status: 403, error: "دمج أسماء الطلاب متاح للمدير الأساسي فقط" };
+  }
+  const checked = validateStudentDisplayName(input.targetName);
+  if (!checked.valid || checked.full_name.split(" ").length < 2) {
+    return { ok: false, status: 400, error: "اكتب الاسم النهائي الموحد (الاسم والكنية على الأقل)" };
+  }
+
+  const sourceIds = Array.from(
+    new Set(
+      input.sourceStudents
+        .map((s) => s.id.trim())
+        .filter((id) => id && id !== input.targetStudentId),
+    ),
+  );
+  if (sourceIds.length === 0) {
+    return { ok: false, status: 400, error: "اختر طالبين على الأقل لتوحيدهما" };
+  }
+
+  await ensureInitialDataSeeded();
+  const targetMosqueLocalId = await findLocalMosqueIdByHints({
+    mosqueId: input.targetMosqueId,
+    mosqueSlug: input.targetMosqueSlug,
+    mosqueName: input.targetMosqueName,
+  });
+  if (!targetMosqueLocalId) {
+    if (input.allowMissingLocal) {
+      return { ok: true, mergedCount: 0, migratedAttendanceCount: 0, targetStudent: null };
+    }
+    return { ok: false, status: 404, error: "المسجد غير موجود" };
+  }
+
+  const nowIso = new Date().toISOString();
+  const mergingIdSet = new Set([input.targetStudentId, ...sourceIds]);
+
+  if (!isDatabaseConfigured()) {
+    const mem = getMemoryStore();
+    const targetBucket = mem.mosqueDatabases.get(targetMosqueLocalId);
+    const targetStudent = targetBucket?.students.get(input.targetStudentId);
+    if (!targetBucket || !targetStudent) {
+      if (input.allowMissingLocal) {
+        return { ok: true, mergedCount: 0, migratedAttendanceCount: 0, targetStudent: null };
+      }
+      return { ok: false, status: 404, error: "الطالب الأساسي غير موجود" };
+    }
+
+    for (const s of targetBucket.students.values()) {
+      if (!mergingIdSet.has(s.id) && s.normalizedName === checked.normalized_name) {
+        return {
+          ok: false,
+          status: 409,
+          error: `الاسم «${s.fullName}» مسجّل لطالب آخر غير محدد في الدمج`,
+        };
+      }
+    }
+
+    const existingDates = new Set<string>();
+    for (const att of targetBucket.attendance.values()) {
+      if (att.studentId === targetStudent.id) {
+        existingDates.add(att.attendedOn);
+        att.studentName = checked.full_name;
+      }
+    }
+
+    targetBucket.students.set(targetStudent.id, {
+      ...targetStudent,
+      fullName: checked.full_name,
+      normalizedName: checked.normalized_name,
+      updatedAt: nowIso,
+    });
+
+    const affectedMosques = new Set<string>([targetMosqueLocalId]);
+    let migratedCount = 0;
+
+    for (const [mId, bucket] of mem.mosqueDatabases.entries()) {
+      let bucketTouched = false;
+      for (const sid of sourceIds) {
+        if (bucket.students.delete(sid)) {
+          bucketTouched = true;
+        }
+      }
+      for (const [attKey, att] of bucket.attendance.entries()) {
+        if (!sourceIds.includes(att.studentId)) continue;
+        bucketTouched = true;
+        if (!existingDates.has(att.attendedOn)) {
+          existingDates.add(att.attendedOn);
+          const newId = `${targetMosqueLocalId}_${att.attendedOn}_${targetStudent.id}`;
+          targetBucket.attendance.set(newId, {
+            id: newId,
+            mosqueId: targetMosqueLocalId,
+            studentId: targetStudent.id,
+            studentName: checked.full_name,
+            attendedOn: att.attendedOn,
+            recordedById: att.recordedById,
+            recordedByName: att.recordedByName,
+            recordedByUsername: att.recordedByUsername,
+            createdAt: att.createdAt,
+          });
+          migratedCount += 1;
+        }
+        bucket.attendance.delete(attKey);
+      }
+      if (bucketTouched) affectedMosques.add(mId);
+    }
+
+    for (const extra of input.migratedAttendance ?? []) {
+      const cleanDate = extra.attendedOn.trim();
+      if (!STAFF_LIMITS.DATE_PATTERN.test(cleanDate) || existingDates.has(cleanDate)) continue;
+      existingDates.add(cleanDate);
+      const newId = `${targetMosqueLocalId}_${cleanDate}_${targetStudent.id}`;
+      targetBucket.attendance.set(newId, {
+        id: newId,
+        mosqueId: targetMosqueLocalId,
+        studentId: targetStudent.id,
+        studentName: checked.full_name,
+        attendedOn: cleanDate,
+        recordedById: extra.recordedById || input.actor.id,
+        recordedByName: extra.recordedByName || input.actor.name,
+        recordedByUsername: extra.recordedByUsername || input.actor.username,
+        createdAt: extra.createdAt || nowIso,
+      });
+      migratedCount += 1;
+    }
+
+    persistMemoryStore();
+    for (const mId of affectedMosques) {
+      await pruneHiddenPublicStudentIds(mId, sourceIds);
+      invalidateLeaderboardCaches(mId);
+    }
+
+    return {
+      ok: true,
+      mergedCount: sourceIds.length,
+      migratedAttendanceCount: migratedCount,
+      targetStudent: {
+        id: targetStudent.id,
+        full_name: checked.full_name,
+        created_at: targetStudent.createdAt,
+        homeMosqueId: targetMosqueLocalId,
+      },
+    };
+  }
+
+  try {
+    const db = getDb();
+    const txRes = await db.transaction(async (tx) => {
+      const targetRows = await tx
+        .select({
+          id: students.id,
+          createdAt: students.createdAt,
+        })
+        .from(students)
+        .where(
+          and(eq(students.id, input.targetStudentId), eq(students.mosqueId, targetMosqueLocalId)),
+        )
+        .limit(1);
+
+      const targetStudent = targetRows[0];
+      if (!targetStudent) {
+        if (input.allowMissingLocal) {
+          return {
+            ok: true as const,
+            mergedCount: 0,
+            migratedAttendanceCount: 0,
+            targetStudent: null,
+            affectedMosques: [] as string[],
+          };
+        }
+        return { ok: false as const, status: 404, error: "الطالب الأساسي غير موجود" };
+      }
+
+      const conflictRows = await tx
+        .select({ id: students.id, fullName: students.fullName })
+        .from(students)
+        .where(
+          and(
+            eq(students.mosqueId, targetMosqueLocalId),
+            eq(students.normalizedName, checked.normalized_name),
+          ),
+        )
+        .limit(1);
+
+      if (conflictRows[0] && !mergingIdSet.has(conflictRows[0].id)) {
+        return {
+          ok: false as const,
+          status: 409,
+          error: `الاسم «${conflictRows[0].fullName}» مسجّل لطالب آخر غير محدد في الدمج`,
+        };
+      }
+
+      const [targetAttRows, sourceAttRows, sourceStudentRows] = await Promise.all([
+        tx
+          .select({ attendedOn: attendance.attendedOn })
+          .from(attendance)
+          .where(eq(attendance.studentId, targetStudent.id)),
+        tx
+          .select({
+            mosqueId: attendance.mosqueId,
+            attendedOn: attendance.attendedOn,
+            recordedById: attendance.recordedById,
+            recordedByName: attendance.recordedByName,
+            recordedByUsername: attendance.recordedByUsername,
+            createdAt: attendance.createdAt,
+          })
+          .from(attendance)
+          .where(inArray(attendance.studentId, sourceIds)),
+        tx
+          .select({ id: students.id, mosqueId: students.mosqueId })
+          .from(students)
+          .where(inArray(students.id, sourceIds)),
+      ]);
+
+      const affectedMosques = new Set<string>([targetMosqueLocalId]);
+      for (const r of sourceAttRows) affectedMosques.add(r.mosqueId);
+      for (const s of sourceStudentRows) affectedMosques.add(s.mosqueId);
+
+      const claimedDates = new Set(targetAttRows.map((r) => r.attendedOn));
+      const toInsert: Array<typeof attendance.$inferInsert> = [];
+
+      for (const r of sourceAttRows) {
+        if (claimedDates.has(r.attendedOn)) continue;
+        claimedDates.add(r.attendedOn);
+        toInsert.push({
+          id: `${targetMosqueLocalId}_${r.attendedOn}_${targetStudent.id}`,
+          mosqueId: targetMosqueLocalId,
+          studentId: targetStudent.id,
+          studentName: checked.full_name,
+          attendedOn: r.attendedOn,
+          recordedById: r.recordedById,
+          recordedByName: r.recordedByName,
+          recordedByUsername: r.recordedByUsername,
+          createdAt: r.createdAt,
+        });
+      }
+
+      for (const extra of input.migratedAttendance ?? []) {
+        const cleanDate = extra.attendedOn.trim();
+        if (!STAFF_LIMITS.DATE_PATTERN.test(cleanDate) || claimedDates.has(cleanDate)) continue;
+        claimedDates.add(cleanDate);
+        toInsert.push({
+          id: `${targetMosqueLocalId}_${cleanDate}_${targetStudent.id}`,
+          mosqueId: targetMosqueLocalId,
+          studentId: targetStudent.id,
+          studentName: checked.full_name,
+          attendedOn: cleanDate,
+          recordedById: extra.recordedById || input.actor.id,
+          recordedByName: extra.recordedByName || input.actor.name,
+          recordedByUsername: extra.recordedByUsername || input.actor.username,
+          createdAt: extra.createdAt || nowIso,
+        });
+      }
+
+      // Delete source students BEFORE renaming targetStudent so uq_students_mosque_norm cannot collide
+      // when adopting one of the source students' normalized names.
+      await tx.delete(students).where(inArray(students.id, sourceIds));
+
+      await tx
+        .update(students)
+        .set({
+          fullName: checked.full_name,
+          normalizedName: checked.normalized_name,
+          updatedAt: nowIso,
+        })
+        .where(and(eq(students.id, targetStudent.id), eq(students.mosqueId, targetMosqueLocalId)));
+
+      await tx
+        .update(attendance)
+        .set({ studentName: checked.full_name })
+        .where(eq(attendance.studentId, targetStudent.id));
+
+      let migratedCount = 0;
+      if (toInsert.length > 0) {
+        for (let i = 0; i < toInsert.length; i += 300) {
+          const chunk = toInsert.slice(i, i + 300);
+          const inserted = await tx
+            .insert(attendance)
+            .values(chunk)
+            .onConflictDoNothing({
+              target: [attendance.mosqueId, attendance.studentId, attendance.attendedOn],
+            })
+            .returning({ id: attendance.id });
+          migratedCount += inserted.length;
+        }
+      }
+
+      return {
+        ok: true as const,
+        mergedCount: sourceStudentRows.length || sourceIds.length,
+        migratedAttendanceCount: migratedCount,
+        targetStudent: {
+          id: targetStudent.id,
+          full_name: checked.full_name,
+          created_at: targetStudent.createdAt,
+          homeMosqueId: targetMosqueLocalId,
+        },
+        affectedMosques: Array.from(affectedMosques),
+      };
+    });
+
+    if (!txRes.ok) return txRes;
+    for (const mId of txRes.affectedMosques) {
+      await pruneHiddenPublicStudentIds(mId, sourceIds);
+      invalidateLeaderboardCaches(mId);
+    }
+    return {
+      ok: true,
+      mergedCount: txRes.mergedCount,
+      migratedAttendanceCount: txRes.migratedAttendanceCount,
+      targetStudent: txRes.targetStudent,
+    };
+  } catch (error) {
+    console.error("Failed to merge students:", error);
+    throw new Error("تعذّر دمج أسماء الطلاب", { cause: error });
   }
 }
 
@@ -2171,11 +2631,14 @@ export async function getPublicLeaderboard(mosqueId: string): Promise<{
       return closed;
     }
 
+    const hiddenSet = await getHiddenPublicStudentIds(mosqueId);
+
     if (!isDatabaseConfigured()) {
       const bucket = getMosqueDatabase(getMemoryStore(), mosqueId);
       const studentRows = Array.from(bucket.students.values()).map((s) => ({
         id: s.id,
         full_name: s.fullName,
+        hidden_from_public: hiddenSet.has(s.id),
       }));
       const attendanceRows = Array.from(bucket.attendance.values()).map((a) => ({
         student_id: a.studentId,
@@ -2205,7 +2668,10 @@ export async function getPublicLeaderboard(mosqueId: string): Promise<{
       const payload = {
         mosque,
         open: true,
-        rows: computePublicLeaderboard(studentRows, attendanceRows),
+        rows: computePublicLeaderboard(
+          studentRows.map((s) => ({ ...s, hidden_from_public: hiddenSet.has(s.id) })),
+          attendanceRows,
+        ),
       };
       leaderboardCache.set(mosqueId, payload);
       return payload;

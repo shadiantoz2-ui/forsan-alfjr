@@ -18,16 +18,31 @@ import {
 } from "firebase/firestore";
 import firebaseConfig from "../../../firebase-applet-config.json";
 import { ApiError, apiJson } from "@/lib/api-client";
+import {
+  PUBLIC_MOSQUES_CACHE_KEY,
+  safeLocalStorageRemove,
+  writeCachedJson,
+} from "@/lib/network-utils";
+import {
+  fetchPublicLeaderboardRowsViaRest,
+  getPublicMosqueViaRest,
+  listPublicMosquesViaRest,
+} from "@/lib/public-rest";
+import { toast } from "sonner";
 import { auth, db, handleFirestoreError, OperationType } from "./client";
 import {
   clearAuthSessionMetaCache,
   createManagedStaffAuthUser,
   deriveUsernameFromEmail,
   fetchBootstrapAdminUid,
+  getCachedCallerProfile,
+  getCachedMosqueName,
   getFirebaseIdToken,
   getQuickFirebaseIdToken,
+  primeCallerProfileCache,
   primeMosqueMetaCache,
 } from "./auth";
+import { createTtlCache, raceWithTimeoutFallback, raceWriteWithOfflineGrace } from "./write-grace";
 import {
   assistantChatDocId,
   attendanceDocId,
@@ -48,6 +63,7 @@ import {
   type StaffAccount,
   type StaffRole,
 } from "./domain";
+import { planStudentMerge, type MergeAttendanceRecord } from "./student-merge";
 import { emailToLogin, loginToEmail } from "@/lib/login";
 import type {
   AttendanceRow,
@@ -83,6 +99,20 @@ function isPermissionDeniedError(err: unknown): boolean {
   const code = extractErrorCode(err).replace(/^firestore\//, "");
   const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
   return code === "permission-denied" || msg.includes("missing or insufficient permissions");
+}
+
+function isMissingIndexError(err: unknown): boolean {
+  const code = extractErrorCode(err).replace(/^firestore\//, "");
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return code === "failed-precondition" || msg.includes("requires an index");
+}
+
+function shouldBypassGrace(): boolean {
+  return (
+    typeof window === "undefined" ||
+    (typeof import.meta !== "undefined" &&
+      (import.meta as { env?: { MODE?: string } }).env?.MODE === "test")
+  );
 }
 
 async function syncDeleteToDatabase(url: string, body: Record<string, unknown>): Promise<void> {
@@ -124,6 +154,28 @@ async function syncRenameStudentToDatabase(
       method: "PATCH",
       headers,
       body: JSON.stringify({ id, mosqueId, fullName }),
+    });
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404) {
+      return;
+    }
+    throw err;
+  }
+}
+
+async function syncMergeStudentsToDatabase(payload: Record<string, unknown>): Promise<void> {
+  const token = (await getQuickFirebaseIdToken()) ?? (await getFirebaseIdToken());
+  const headers: Record<string, string> = {
+    "X-Skip-Firestore-Sync": "1",
+  };
+  if (token) {
+    headers["Authorization"] = `Bearer ${token}`;
+  }
+  try {
+    await apiJson("/api/students", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ mode: "merge", ...payload }),
     });
   } catch (err) {
     if (err instanceof ApiError && err.status === 404) {
@@ -198,25 +250,183 @@ type CallerProfile = {
   mosqueId: string | null;
 };
 
-const PROFILE_CACHE_TTL_MS = 120_000;
-const TEACHER_ENTRY_CACHE_TTL_MS = 10_000;
+const TEACHER_ENTRY_CACHE_TTL_MS = 15_000;
 
-let cachedCallerProfile: { fetchedAt: number; profile: CallerProfile } | null = null;
+const publicMosquesCache = createTtlCache<PublicMosqueSummary[]>(60_000);
 const teacherEntryCache = new Map<string, { fetchedAt: number; enabled: boolean }>();
 const mosqueNameCache = new Map<string, string>();
+const hiddenPublicIdsCache = new Map<string, { fetchedAt: number; ids: Set<string> }>();
+const hiddenPublicInFlight = new Map<string, Promise<Set<string>>>();
+let globalAttendanceUnsupported = false;
+let dayAttendanceCompoundUnsupported = false;
+let myDayCompoundUnsupported = false;
+let myDayLegacyCompoundUnsupported = false;
+let studentAttCompoundUnsupported = false;
 
 export function clearFirestoreSessionCache(): void {
-  cachedCallerProfile = null;
+  clearAuthSessionMetaCache();
+  publicMosquesCache.clear();
+  safeLocalStorageRemove(PUBLIC_MOSQUES_CACHE_KEY);
   teacherEntryCache.clear();
   mosqueNameCache.clear();
+  hiddenPublicIdsCache.clear();
+  hiddenPublicInFlight.clear();
+  globalAttendanceUnsupported = false;
+  dayAttendanceCompoundUnsupported = false;
+  myDayCompoundUnsupported = false;
+  myDayLegacyCompoundUnsupported = false;
+  studentAttCompoundUnsupported = false;
 }
 
-async function resolveMosqueNameById(mosqueId: string): Promise<string> {
+const HIDDEN_IDS_CACHE_TTL_MS = 60_000;
+const HIDDEN_IDS_LOCAL_KEY_PREFIX = "rijal_hidden_students_v1:";
+
+function readLocalHiddenStudentIds(mosqueId: string): Set<string> {
+  if (typeof window === "undefined" || !mosqueId) return new Set();
+  try {
+    const raw = window.localStorage.getItem(`${HIDDEN_IDS_LOCAL_KEY_PREFIX}${mosqueId}`);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(
+      parsed.filter((id): id is string => typeof id === "string" && id.trim().length > 0),
+    );
+  } catch {
+    return new Set();
+  }
+}
+
+function writeLocalHiddenStudentIds(mosqueId: string, ids: Set<string>): void {
+  if (typeof window === "undefined" || !mosqueId) return;
+  try {
+    const key = `${HIDDEN_IDS_LOCAL_KEY_PREFIX}${mosqueId}`;
+    if (ids.size === 0) {
+      window.localStorage.removeItem(key);
+    } else {
+      window.localStorage.setItem(key, JSON.stringify(Array.from(ids).sort()));
+    }
+  } catch {
+    /* ignore storage quota errors */
+  }
+}
+
+function mergeLocalHiddenStudentId(mosqueId: string, studentId: string, hidden: boolean): void {
+  const next = readLocalHiddenStudentIds(mosqueId);
+  if (hidden) {
+    next.add(studentId);
+  } else {
+    next.delete(studentId);
+  }
+  writeLocalHiddenStudentIds(mosqueId, next);
+}
+
+function resolveEffectiveStudentHidden(
+  firestoreHiddenField: unknown,
+  studentId: string,
+  serverHiddenSet: Set<string> | null,
+  localHiddenSet: Set<string> | null,
+): boolean {
+  if (firestoreHiddenField === true) return true;
+  if (firestoreHiddenField === false) return false;
+  return Boolean(serverHiddenSet?.has(studentId) || localHiddenSet?.has(studentId));
+}
+
+async function fetchServerHiddenStudentIds(mosqueId: string): Promise<Set<string>> {
+  if (typeof window === "undefined" || !mosqueId) return new Set();
+  const localIds = readLocalHiddenStudentIds(mosqueId);
+  const cached = hiddenPublicIdsCache.get(mosqueId);
+  if (cached && Date.now() - cached.fetchedAt < HIDDEN_IDS_CACHE_TTL_MS) {
+    const merged = new Set(cached.ids);
+    for (const id of localIds) merged.add(id);
+    return merged;
+  }
+  const existingFlight = hiddenPublicInFlight.get(mosqueId);
+  if (existingFlight) return existingFlight;
+
+  const task = (async () => {
+    try {
+      const token = (await getQuickFirebaseIdToken()) ?? (await getFirebaseIdToken());
+      if (!token) {
+        const merged = new Set(cached?.ids ?? []);
+        for (const id of localIds) merged.add(id);
+        return merged;
+      }
+      const res = await raceWithTimeoutFallback(
+        apiJson<{ hiddenStudentIds?: string[] }>(
+          `/api/students?mosqueId=${encodeURIComponent(mosqueId)}`,
+          {
+            headers: { Authorization: `Bearer ${token}` },
+          },
+        ),
+        2_500,
+        null,
+        shouldBypassGrace(),
+      );
+      if (!res) {
+        const merged = new Set(cached?.ids ?? []);
+        for (const id of localIds) merged.add(id);
+        return merged;
+      }
+      const next = new Set(
+        Array.isArray(res.hiddenStudentIds)
+          ? res.hiddenStudentIds.filter(
+              (id): id is string => typeof id === "string" && id.length > 0,
+            )
+          : [],
+      );
+      // Never let an ephemeral server restart returning [] wipe out known hidden IDs.
+      for (const id of localIds) {
+        next.add(id);
+      }
+      hiddenPublicIdsCache.set(mosqueId, { fetchedAt: Date.now(), ids: next });
+      return next;
+    } catch {
+      const merged = new Set(cached?.ids ?? []);
+      for (const id of localIds) merged.add(id);
+      return merged;
+    } finally {
+      hiddenPublicInFlight.delete(mosqueId);
+    }
+  })();
+
+  hiddenPublicInFlight.set(mosqueId, task);
+  return task;
+}
+
+function updateCachedHiddenStudentId(mosqueId: string, studentId: string, hidden: boolean): void {
+  const existing = hiddenPublicIdsCache.get(mosqueId);
+  const next = new Set(existing?.ids ?? []);
+  if (hidden) {
+    next.add(studentId);
+  } else {
+    next.delete(studentId);
+  }
+  hiddenPublicIdsCache.set(mosqueId, { fetchedAt: Date.now(), ids: next });
+}
+
+async function resolveMosqueNameById(mosqueId: string, qc?: QueryClient): Promise<string> {
   const cached = mosqueNameCache.get(mosqueId);
   if (cached) return cached;
+  const authCached = getCachedMosqueName(mosqueId);
+  if (authCached) {
+    mosqueNameCache.set(mosqueId, authCached);
+    return authCached;
+  }
+  const qcMosques =
+    qc?.getQueryData<PublicMosqueSummary[]>(["mosques"]) ?? publicMosquesCache.peek();
+  const matched = qcMosques?.find((m) => m.id === mosqueId);
+  if (matched?.name) {
+    mosqueNameCache.set(mosqueId, matched.name);
+    return matched.name;
+  }
   try {
-    const snap = await getDoc(doc(db, "mosques", mosqueId));
-    if (snap.exists()) {
+    const snap = await raceWithTimeoutFallback(
+      getDoc(doc(db, "mosques", mosqueId)),
+      800,
+      null,
+      shouldBypassGrace(),
+    );
+    if (snap?.exists()) {
       const name = String(snap.data()["name"] ?? "")
         .trim()
         .slice(0, MOSQUE_LIMITS.NAME_MAX);
@@ -233,12 +443,9 @@ async function resolveMosqueNameById(mosqueId: string): Promise<string> {
 
 async function resolveCallerProfile(): Promise<CallerProfile> {
   const meta = getCurrentStaffMeta();
-  if (
-    cachedCallerProfile &&
-    cachedCallerProfile.profile.uid === meta.uid &&
-    Date.now() - cachedCallerProfile.fetchedAt < PROFILE_CACHE_TTL_MS
-  ) {
-    return cachedCallerProfile.profile;
+  const cached = getCachedCallerProfile(meta.uid);
+  if (cached) {
+    return cached;
   }
   const snap = await getDoc(doc(db, "staff_profiles", meta.uid));
   if (!snap.exists()) {
@@ -267,7 +474,7 @@ async function resolveCallerProfile(): Promise<CallerProfile> {
     isPrimaryAdmin,
     mosqueId: isPrimaryAdmin ? null : mosqueId,
   };
-  cachedCallerProfile = { fetchedAt: Date.now(), profile };
+  primeCallerProfileCache(profile);
   return profile;
 }
 
@@ -282,105 +489,84 @@ function buildMosqueSlug(name: string, id: string): string {
   return base.slice(0, 120);
 }
 
-// --- Public REST fallback helpers ---
-
-interface FirestoreRestValue {
-  stringValue?: string;
-  booleanValue?: boolean;
-  integerValue?: string;
-  doubleValue?: number;
-  timestampValue?: string;
-  arrayValue?: {
-    values?: Array<{
-      mapValue?: {
-        fields?: Record<string, FirestoreRestValue>;
-      };
-    }>;
-  };
-}
-
-interface FirestoreRestDocument {
-  name?: string;
-  fields?: Record<string, FirestoreRestValue>;
-}
-
-async function fetchPublicRestJson<T>(url: string): Promise<T | null> {
-  const res = await fetch(url);
-  if (res.status === 404) return null;
-  if (!res.ok) throw new Error(`Public REST request failed: ${res.status}`);
-  return (await res.json()) as T;
-}
-
-function parsePublicMosqueSummaryFromRest(docObj: FirestoreRestDocument): PublicMosqueSummary {
-  const parts = (docObj.name ?? "").split("/");
-  const docId = parts[parts.length - 1] ?? "";
-  const f = docObj.fields ?? {};
-  return {
-    id: f["id"]?.stringValue ?? docId,
-    name: f["name"]?.stringValue ?? "",
-    slug: f["slug"]?.stringValue ?? docId,
-    logoUrl: f["logoUrl"]?.stringValue ?? "",
-    resultsPublic: Boolean(f["resultsPublic"]?.booleanValue),
-    createdAt: f["createdAt"]?.timestampValue ?? new Date().toISOString(),
-  };
+function primeMosquesMetaFromList(list: PublicMosqueSummary[]): PublicMosqueSummary[] {
+  for (const m of list) {
+    if (m.name) mosqueNameCache.set(m.id, m.name);
+    primeMosqueMetaCache(m.id, {
+      mosqueName: m.name || null,
+      mosqueLogoUrl: m.logoUrl || null,
+    });
+  }
+  return list;
 }
 
 // --- Mosques (Directory, CRUD, Overview, Export) ---
 
 export async function listPublicMosquesFirestore(): Promise<PublicMosqueSummary[]> {
-  const path = "mosques";
-  try {
-    const snap = await getDocs(collection(db, "mosques"));
-    return snap.docs
-      .map((d) => {
-        const data = d.data();
-        const name = String(data["name"] ?? "");
-        const logoUrl = String(data["logoUrl"] ?? "");
-        if (name) {
-          mosqueNameCache.set(d.id, name);
-        }
-        primeMosqueMetaCache(d.id, {
-          mosqueName: name || null,
-          mosqueLogoUrl: logoUrl || null,
-        });
-        return {
-          id: d.id,
-          name,
-          slug: String(data["slug"] ?? d.id),
-          logoUrl,
-          resultsPublic: Boolean(data["resultsPublic"]),
-          createdAt: toIsoString(data["createdAt"]),
-        };
-      })
-      .sort((a, b) => a.name.localeCompare(b.name, "ar"));
-  } catch (err) {
-    const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
-    if (msg.includes("offline") || msg.includes("unavailable")) {
-      const dbId = encodeURIComponent(firebaseConfig.firestoreDatabaseId || "(default)");
-      const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseConfig.projectId)}/databases/${dbId}/documents:runQuery`;
-      const res = await fetch(url, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          structuredQuery: {
-            from: [{ collectionId: "mosques" }],
-            limit: 300,
-          },
-        }),
-      });
-      if (!res.ok) throw new Error(`Public REST query failed: ${res.status}`);
-      const rows = (await res.json()) as Array<{ document?: FirestoreRestDocument }>;
-      return rows
-        .map((row) => row.document)
-        .filter((d): d is FirestoreRestDocument => Boolean(d))
-        .map(parsePublicMosqueSummaryFromRest)
-        .sort((a, b) => a.name.localeCompare(b.name, "ar"));
+  return publicMosquesCache.getOrLoad(async () => {
+    const path = "mosques";
+    if (!auth.currentUser) {
+      try {
+        return primeMosquesMetaFromList(await listPublicMosquesViaRest());
+      } catch {
+        /* fall back to Firestore SDK if REST fails */
+      }
     }
-    handleFirestoreError(err, OperationType.LIST, path);
-  }
+    try {
+      const snap = await getDocs(collection(db, "mosques"));
+      const list = snap.docs
+        .map((d) => {
+          const data = d.data();
+          const name = String(data["name"] ?? "");
+          const logoUrl = String(data["logoUrl"] ?? "");
+          if (name) {
+            mosqueNameCache.set(d.id, name);
+          }
+          primeMosqueMetaCache(d.id, {
+            mosqueName: name || null,
+            mosqueLogoUrl: logoUrl || null,
+          });
+          return {
+            id: d.id,
+            name,
+            slug: String(data["slug"] ?? d.id),
+            logoUrl,
+            resultsPublic: Boolean(data["resultsPublic"]),
+            createdAt: toIsoString(data["createdAt"]),
+          };
+        })
+        .sort((a, b) => a.name.localeCompare(b.name, "ar"));
+      writeCachedJson(PUBLIC_MOSQUES_CACHE_KEY, list);
+      return list;
+    } catch (err) {
+      const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+      if (msg.includes("offline") || msg.includes("unavailable")) {
+        return primeMosquesMetaFromList(await listPublicMosquesViaRest());
+      }
+      handleFirestoreError(err, OperationType.LIST, path);
+    }
+  });
 }
 
 export async function getPublicMosqueFirestore(mosqueId: string): Promise<PublicMosqueSummary> {
+  const cached = publicMosquesCache.peek()?.find((m) => m.id === mosqueId);
+  if (cached) return cached;
+
+  if (!auth.currentUser) {
+    try {
+      const summary = await getPublicMosqueViaRest(mosqueId);
+      if (summary.name) mosqueNameCache.set(summary.id, summary.name);
+      primeMosqueMetaCache(summary.id, {
+        mosqueName: summary.name || null,
+        mosqueLogoUrl: summary.logoUrl || null,
+      });
+      return summary;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) throw err;
+      /* fall back to Firestore SDK */
+    }
+  }
+
   const path = `mosques/${mosqueId}`;
   try {
     const snap = await getDoc(doc(db, "mosques", mosqueId));
@@ -388,7 +574,7 @@ export async function getPublicMosqueFirestore(mosqueId: string): Promise<Public
       throw new ApiError("المسجد غير موجود", 404);
     }
     const data = snap.data();
-    return {
+    const summary: PublicMosqueSummary = {
       id: snap.id,
       name: String(data["name"] ?? ""),
       slug: String(data["slug"] ?? snap.id),
@@ -396,15 +582,15 @@ export async function getPublicMosqueFirestore(mosqueId: string): Promise<Public
       resultsPublic: Boolean(data["resultsPublic"]),
       createdAt: toIsoString(data["createdAt"]),
     };
+    if (summary.name) {
+      mosqueNameCache.set(snap.id, summary.name);
+    }
+    return summary;
   } catch (err) {
     if (err instanceof ApiError) throw err;
     const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
     if (msg.includes("offline") || msg.includes("unavailable")) {
-      const dbId = encodeURIComponent(firebaseConfig.firestoreDatabaseId || "(default)");
-      const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseConfig.projectId)}/databases/${dbId}/documents/mosques/${encodeURIComponent(mosqueId)}`;
-      const docObj = await fetchPublicRestJson<FirestoreRestDocument>(url);
-      if (!docObj) throw new ApiError("المسجد غير موجود", 404);
-      return parsePublicMosqueSummaryFromRest(docObj);
+      return getPublicMosqueViaRest(mosqueId);
     }
     handleFirestoreError(err, OperationType.GET, path);
   }
@@ -456,6 +642,13 @@ export async function createMosqueFirestore(input: {
       updatedByUid: caller.uid,
     });
     await runWithRetry(() => batch.commit());
+    publicMosquesCache.clear();
+    safeLocalStorageRemove(PUBLIC_MOSQUES_CACHE_KEY);
+    mosqueNameCache.set(ref.id, check.name);
+    primeMosqueMetaCache(ref.id, {
+      mosqueName: check.name,
+      mosqueLogoUrl: check.logoUrl || null,
+    });
 
     const nowIso = new Date().toISOString();
     return {
@@ -513,6 +706,9 @@ export async function updateMosqueFirestore(
         updatedAt: serverTimestamp(),
       }),
     );
+    publicMosquesCache.clear();
+    safeLocalStorageRemove(PUBLIC_MOSQUES_CACHE_KEY);
+    mosqueNameCache.set(mosqueId, check.name);
     primeMosqueMetaCache(mosqueId, {
       mosqueName: check.name,
       mosqueLogoUrl: check.logoUrl || null,
@@ -679,6 +875,9 @@ export async function deleteMosqueFirestore(mosqueId: string): Promise<void> {
       await runWithRetry(() => deleteDoc(pubSnap.ref));
     }
     await runWithRetry(() => deleteDoc(doc(db, "mosques", mosqueId)));
+    publicMosquesCache.clear();
+    safeLocalStorageRemove(PUBLIC_MOSQUES_CACHE_KEY);
+    mosqueNameCache.delete(mosqueId);
     clearAuthSessionMetaCache();
     await syncDeleteToDatabase("/api/mosques", {
       id: mosqueId,
@@ -701,16 +900,21 @@ export async function getPlatformOverviewForDateFirestore(
 
   let currentPath = "mosques";
   try {
-    const mosquesSnap = await getDocs(collection(db, "mosques"));
-    currentPath = "staff_accounts";
-    const staffSnap = await getDocs(collection(db, "staff_accounts"));
-    currentPath = "global_attendance";
-    const dayAttSnap = await getDocs(
-      query(collection(db, "global_attendance"), where("attended_on", "==", date)),
-    ).catch((err) => {
-      if (isPermissionDeniedError(err)) return null;
-      throw err;
-    });
+    const [mosquesSnap, staffSnap, dayAttSnap] = await Promise.all([
+      getDocs(collection(db, "mosques")),
+      getDocs(collection(db, "staff_accounts")),
+      globalAttendanceUnsupported
+        ? Promise.resolve(null)
+        : getDocs(
+            query(collection(db, "global_attendance"), where("attended_on", "==", date)),
+          ).catch((err) => {
+            if (isPermissionDeniedError(err)) {
+              globalAttendanceUnsupported = true;
+              return null;
+            }
+            throw err;
+          }),
+    ]);
 
     const useLegacyAttendance = dayAttSnap === null;
     const dayAttByMosque = new Map<string, MosqueDayAttendanceItem[]>();
@@ -1039,9 +1243,12 @@ export async function listStaffAccountsFirestore(mosqueId: string): Promise<Staf
   const path = "staff_accounts";
   try {
     const caller = await resolveCallerProfile();
-    const [mosqueSnap, mosqueStaffSnap, bootstrapAdminUid] = await Promise.all([
+    const [mosqueSnap, mosqueStaffSnap, primarySnap, bootstrapAdminUid] = await Promise.all([
       getDoc(doc(db, "mosques", mosqueId)),
       getDocs(query(collection(db, "staff_accounts"), where("mosqueId", "==", mosqueId))),
+      caller.isPrimaryAdmin
+        ? getDocs(query(collection(db, "staff_accounts"), where("isPrimaryAdmin", "==", true)))
+        : Promise.resolve(null),
       caller.isPrimaryAdmin ? fetchBootstrapAdminUid() : Promise.resolve(null),
     ]);
     const mosqueName = mosqueSnap.exists() ? String(mosqueSnap.data()["name"] ?? "") : null;
@@ -1050,10 +1257,7 @@ export async function listStaffAccountsFirestore(mosqueId: string): Promise<Staf
       mapStaffDocToView(d, mosqueName, bootstrapAdminUid),
     );
 
-    if (caller.isPrimaryAdmin) {
-      const primarySnap = await getDocs(
-        query(collection(db, "staff_accounts"), where("isPrimaryAdmin", "==", true)),
-      );
+    if (primarySnap) {
       for (const pDoc of primarySnap.docs) {
         if (!views.some((v) => v.id === pDoc.id)) {
           views.push(mapStaffDocToView(pDoc, null, bootstrapAdminUid));
@@ -1850,6 +2054,8 @@ export async function setMosqueSettingsFirestore(
     }
 
     if (patch.results_public !== undefined) {
+      publicMosquesCache.clear();
+      safeLocalStorageRemove(PUBLIC_MOSQUES_CACHE_KEY);
       await syncPublicResultsForMosque(mosqueId, patch.results_public);
     }
   } catch (err) {
@@ -1862,43 +2068,107 @@ export async function fetchPublicMosqueResultsFirestore(mosqueId: string): Promi
   open: boolean;
   rows: { full_name: string; days: number }[];
 }> {
+  const fetchRows = async (): Promise<{ full_name: string; days: number }[]> => {
+    if (!auth.currentUser) {
+      try {
+        return await fetchPublicLeaderboardRowsViaRest(mosqueId);
+      } catch {
+        /* fall back to Firestore SDK */
+      }
+    }
+    const pubPath = `mosques/${mosqueId}/public_results/latest`;
+    try {
+      const pubSnap = await getDoc(doc(db, "mosques", mosqueId, "public_results", "latest"));
+      if (!pubSnap.exists()) {
+        return [];
+      }
+      const rawRows = pubSnap.data()["rows"];
+      return Array.isArray(rawRows)
+        ? rawRows.map((r) => ({
+            full_name: String((r as { full_name?: unknown })?.full_name ?? ""),
+            days: Number((r as { days?: unknown })?.days ?? 0),
+          }))
+        : [];
+    } catch (err) {
+      const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+      if (msg.includes("offline") || msg.includes("unavailable")) {
+        return fetchPublicLeaderboardRowsViaRest(mosqueId);
+      }
+      handleFirestoreError(err, OperationType.GET, pubPath);
+    }
+  };
+
+  const cachedOpen =
+    publicMosquesCache.peek()?.find((m) => m.id === mosqueId)?.resultsPublic === true;
+  const rowsPromise = cachedOpen ? fetchRows().catch((err) => ({ __err: err }) as const) : null;
   const mosque = await getPublicMosqueFirestore(mosqueId);
   if (!mosque.resultsPublic) {
     return { mosque, open: false, rows: [] };
   }
-
-  const pubPath = `mosques/${mosqueId}/public_results/latest`;
-  try {
-    const pubSnap = await getDoc(doc(db, "mosques", mosqueId, "public_results", "latest"));
-    if (!pubSnap.exists()) {
-      return { mosque, open: true, rows: [] };
-    }
-    const rawRows = pubSnap.data()["rows"];
-    const rows = Array.isArray(rawRows)
-      ? rawRows.map((r) => ({
-          full_name: String((r as { full_name?: unknown })?.full_name ?? ""),
-          days: Number((r as { days?: unknown })?.days ?? 0),
-        }))
-      : [];
-    return { mosque, open: true, rows };
-  } catch (err) {
-    const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
-    if (msg.includes("offline") || msg.includes("unavailable")) {
-      const dbId = encodeURIComponent(firebaseConfig.firestoreDatabaseId || "(default)");
-      const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseConfig.projectId)}/databases/${dbId}/documents/mosques/${encodeURIComponent(mosqueId)}/public_results/latest`;
-      const pubDoc = await fetchPublicRestJson<FirestoreRestDocument>(url);
-      const rawValues = pubDoc?.fields?.["rows"]?.arrayValue?.values ?? [];
-      const rows = rawValues.map((entry) => {
-        const f = entry.mapValue?.fields;
-        return {
-          full_name: String(f?.["full_name"]?.stringValue ?? ""),
-          days: Number(f?.["days"]?.integerValue ?? f?.["days"]?.doubleValue ?? 0),
-        };
-      });
-      return { mosque, open: true, rows };
-    }
-    handleFirestoreError(err, OperationType.GET, pubPath);
+  const rowsResult = rowsPromise ? await rowsPromise : await fetchRows();
+  if (typeof rowsResult === "object" && rowsResult !== null && "__err" in rowsResult) {
+    throw rowsResult.__err;
   }
+  return { mosque, open: true, rows: rowsResult };
+}
+
+export async function fetchAllPublicMosquesResultsFirestore(): Promise<
+  Array<{
+    mosque: PublicMosqueSummary;
+    open: boolean;
+    rows: { full_name: string; days: number }[];
+  }>
+> {
+  const mosques = await listPublicMosquesFirestore();
+  return Promise.all(
+    mosques.map(async (mosque) => {
+      if (!mosque.resultsPublic) {
+        return { mosque, open: false, rows: [] };
+      }
+      try {
+        const res = await fetchPublicMosqueResultsFirestore(mosque.id);
+        return res;
+      } catch {
+        return { mosque, open: true, rows: [] };
+      }
+    }),
+  );
+}
+
+export async function setAllMosquesResultsPublicFirestore(
+  open: boolean,
+): Promise<{ updatedCount: number; failedCount: number; open: boolean }> {
+  const caller = await resolveCallerProfile();
+  if (caller.role !== "admin" || !caller.isPrimaryAdmin) {
+    throw new ApiError("تفعيل أو إغلاق النتائج لكل المساجد متاح للمدير الأساسي فقط", 403);
+  }
+  const mosques = await listPublicMosquesFirestore();
+  if (mosques.length === 0) {
+    return { updatedCount: 0, failedCount: 0, open };
+  }
+
+  let updatedCount = 0;
+  let failedCount = 0;
+  await Promise.all(
+    mosques.map(async (mosque) => {
+      try {
+        await runWithRetry(() =>
+          updateDoc(doc(db, "mosques", mosque.id), {
+            resultsPublic: open,
+            updatedAt: serverTimestamp(),
+          }),
+        );
+        await syncPublicResultsForMosque(mosque.id, open);
+        updatedCount += 1;
+      } catch {
+        failedCount += 1;
+      }
+    }),
+  );
+
+  publicMosquesCache.clear();
+  safeLocalStorageRemove(PUBLIC_MOSQUES_CACHE_KEY);
+  return { updatedCount, failedCount, open };
 }
 
 // --- Students (Affiliated With Home Mosque; Shared Read For Cross-Mosque Check-In) ---
@@ -1906,17 +2176,29 @@ export async function fetchPublicMosqueResultsFirestore(mosqueId: string): Promi
 export async function fetchStudentsFirestore(mosqueId: string): Promise<Student[]> {
   const path = `mosques/${mosqueId}/students`;
   try {
-    const snap = await getDocs(
-      query(collection(db, "mosques", mosqueId, "students"), orderBy("full_name")),
-    );
+    const [snap, hiddenSet] = await Promise.all([
+      getDocs(query(collection(db, "mosques", mosqueId, "students"), orderBy("full_name"))),
+      fetchServerHiddenStudentIds(mosqueId),
+    ]);
+    const localHiddenSet = readLocalHiddenStudentIds(mosqueId);
     const homeMosqueName = mosqueNameCache.get(mosqueId) || undefined;
-    return snap.docs.map((d) => ({
-      id: d.id,
-      full_name: String(d.data()["full_name"] ?? ""),
-      created_at: toIsoString(d.data()["createdAt"]),
-      homeMosqueId: mosqueId,
-      ...(homeMosqueName ? { homeMosqueName } : {}),
-    }));
+    return snap.docs.map((d) => {
+      const data = d.data();
+      const isHidden = resolveEffectiveStudentHidden(
+        data["hidden_from_public"],
+        d.id,
+        hiddenSet,
+        localHiddenSet,
+      );
+      return {
+        id: d.id,
+        full_name: String(data["full_name"] ?? ""),
+        created_at: toIsoString(data["createdAt"]),
+        homeMosqueId: mosqueId,
+        ...(homeMosqueName ? { homeMosqueName } : {}),
+        ...(isHidden ? { hidden_from_public: true } : {}),
+      };
+    });
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, path);
   }
@@ -1924,21 +2206,35 @@ export async function fetchStudentsFirestore(mosqueId: string): Promise<Student[
 
 export async function fetchSharedStudentsFirestore(
   preferredMosqueId?: string | null,
+  options?: { includeHiddenStatus?: boolean },
 ): Promise<Student[]> {
+  const includeHiddenStatus = options?.includeHiddenStatus === true;
   let path = "mosques";
   try {
     const mosques = await listPublicMosquesFirestore();
     const collected: Student[] = [];
     await runInParallelChunks(mosques, 8, async (mosque) => {
       try {
-        const snap = await getDocs(collection(db, "mosques", mosque.id, "students"));
+        const [snap, hiddenSet] = await Promise.all([
+          getDocs(collection(db, "mosques", mosque.id, "students")),
+          includeHiddenStatus ? fetchServerHiddenStudentIds(mosque.id) : Promise.resolve(null),
+        ]);
+        const localHiddenSet = includeHiddenStatus ? readLocalHiddenStudentIds(mosque.id) : null;
         for (const d of snap.docs) {
+          const data = d.data();
+          const isHidden = resolveEffectiveStudentHidden(
+            data["hidden_from_public"],
+            d.id,
+            hiddenSet,
+            localHiddenSet,
+          );
           collected.push({
             id: d.id,
-            full_name: String(d.data()["full_name"] ?? ""),
-            created_at: toIsoString(d.data()["createdAt"]),
+            full_name: String(data["full_name"] ?? ""),
+            created_at: toIsoString(data["createdAt"]),
             homeMosqueId: mosque.id,
             homeMosqueName: mosque.name,
+            ...(isHidden ? { hidden_from_public: true } : {}),
           });
         }
       } catch (err) {
@@ -1980,15 +2276,19 @@ async function findStudentAcrossMosquesByNormalizedName(
       );
       if (!snap.empty && !found) {
         const first = snap.docs[0]!;
+        const data = first.data();
+        const hiddenSet = await fetchServerHiddenStudentIds(mosque.id);
+        const isHidden = data["hidden_from_public"] === true || hiddenSet.has(first.id);
         found = {
           mosqueId: mosque.id,
           mosqueName: mosque.name,
           student: {
             id: first.id,
-            full_name: String(first.data()["full_name"] ?? ""),
-            created_at: toIsoString(first.data()["createdAt"]),
+            full_name: String(data["full_name"] ?? ""),
+            created_at: toIsoString(data["createdAt"]),
             homeMosqueId: mosque.id,
             homeMosqueName: mosque.name,
+            ...(isHidden ? { hidden_from_public: true } : {}),
           },
         };
       }
@@ -2000,6 +2300,117 @@ async function findStudentAcrossMosquesByNormalizedName(
     }
   });
   return found;
+}
+
+async function findDuplicateStudentForWrite(
+  qc: QueryClient | undefined,
+  mosqueId: string,
+  normalizedName: string,
+  excludeStudentId?: string,
+): Promise<{ student: Student; mosqueId: string; mosqueName: string } | null> {
+  const cachedShared = qc?.getQueryData<Student[]>(["shared-students"]);
+  const cachedMosque = qc?.getQueryData<Student[]>(["students", mosqueId]);
+  const pool = cachedShared ?? cachedMosque;
+  const localMatch = pool?.find(
+    (s) =>
+      s.id !== excludeStudentId &&
+      validateStudentDisplayName(s.full_name).normalized_name === normalizedName,
+  );
+  if (localMatch) {
+    return {
+      student: localMatch,
+      mosqueId: localMatch.homeMosqueId ?? mosqueId,
+      mosqueName: localMatch.homeMosqueName ?? "",
+    };
+  }
+
+  const bypass = shouldBypassGrace();
+  if (cachedShared) {
+    // Shared roster is already in memory across mosques; only double-check the active mosque
+    // via a bounded indexed lookup so slow mobile links never block on N mosques.
+    const snap = await raceWithTimeoutFallback(
+      getDocs(
+        query(
+          collection(db, "mosques", mosqueId, "students"),
+          where("normalized_name", "==", normalizedName),
+          limit(2),
+        ),
+      ),
+      1_000,
+      null,
+      bypass,
+    ).catch(() => null);
+    const matchDoc = snap?.docs.find((d) => d.id !== excludeStudentId);
+    if (matchDoc) {
+      const mName = await resolveMosqueNameById(mosqueId, qc);
+      const data = matchDoc.data();
+      return {
+        mosqueId,
+        mosqueName: mName,
+        student: {
+          id: matchDoc.id,
+          full_name: String(data["full_name"] ?? ""),
+          created_at: toIsoString(data["createdAt"]),
+          homeMosqueId: mosqueId,
+          ...(mName ? { homeMosqueName: mName } : {}),
+          ...(data["hidden_from_public"] === true ? { hidden_from_public: true } : {}),
+        },
+      };
+    }
+    return null;
+  }
+
+  const crossMatch = await raceWithTimeoutFallback(
+    findStudentAcrossMosquesByNormalizedName(normalizedName, mosqueId),
+    1_400,
+    null,
+    bypass || !cachedMosque,
+  );
+  if (crossMatch && crossMatch.student.id !== excludeStudentId) {
+    return crossMatch;
+  }
+  return null;
+}
+
+function updateQueryObserverIfReady<T>(
+  qc: QueryClient,
+  queryKey: readonly unknown[],
+  updater: (old: T) => T,
+): void {
+  const existing = qc.getQueryData<T>(queryKey);
+  if (existing !== undefined) {
+    qc.setQueryData<T>(queryKey, (old) => (old !== undefined ? updater(old) : old));
+    return;
+  }
+  const hasActiveObserver = Boolean(
+    qc.getQueryCache().find({ queryKey, exact: true, type: "active" }),
+  );
+  if (hasActiveObserver) {
+    void qc.invalidateQueries({ queryKey, exact: true, refetchType: "active" });
+  }
+}
+
+function rollbackAttendanceInCache(
+  qc: QueryClient,
+  mosqueId: string,
+  date: string,
+  attDocId: string,
+): void {
+  qc.setQueryData<DayRow[]>(["attendance", mosqueId, date], (old) =>
+    old ? old.filter((r) => r.id !== attDocId) : old,
+  );
+  qc.setQueryData<StaffRecordingItem[]>(["my-day-recordings", mosqueId, date], (old) =>
+    old ? old.filter((r) => r.id !== attDocId) : old,
+  );
+}
+
+function rollbackStudentInCache(qc: QueryClient, mosqueId: string, studentId: string): void {
+  qc.setQueryData<Student[]>(["students", mosqueId], (old) =>
+    old ? old.filter((s) => s.id !== studentId) : old,
+  );
+  qc.setQueryData<Student[]>(["shared-students"], (old) =>
+    old ? old.filter((s) => s.id !== studentId) : old,
+  );
 }
 
 export async function addStudentFirestore(
@@ -2031,15 +2442,23 @@ export async function addStudentFirestore(
     }
 
     const newRef = doc(collection(db, "mosques", mosqueId, "students"));
-    await runWithRetry(() =>
-      setDoc(newRef, {
-        mosqueId,
-        full_name,
-        normalized_name,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-        createdByUid: caller.uid,
-      }),
+    await raceWriteWithOfflineGrace(
+      runWithRetry(() =>
+        setDoc(newRef, {
+          mosqueId,
+          full_name,
+          normalized_name,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+          createdByUid: caller.uid,
+        }),
+      ),
+      {
+        bypassGrace: shouldBypassGrace(),
+        onBackgroundError: () => {
+          toast.error(`تعذّر مزامنة إضافة ${full_name}، تحقق من الاتصال`);
+        },
+      },
     );
 
     const homeMosqueName = await resolveMosqueNameById(mosqueId);
@@ -2077,23 +2496,9 @@ export async function addStudentAndRecordAttendanceFirestore(
   const caller = await resolveCallerProfile();
   await assertMosqueTeacherEntryAllowed(mosqueId, caller.role, qc);
 
-  const cachedShared = qc.getQueryData<Student[]>(["shared-students"]);
-  const cachedMosque = qc.getQueryData<Student[]>(["students", mosqueId]);
-  const pool = cachedShared ?? cachedMosque;
-  const localMatch = pool?.find(
-    (s) => validateStudentDisplayName(s.full_name).normalized_name === normalized_name,
-  );
-  if (localMatch) {
-    return {
-      status: "duplicate",
-      existing: localMatch.full_name,
-      student: localMatch,
-    };
-  }
-
   const path = `mosques/${mosqueId}/students`;
   try {
-    const dupMatch = await findStudentAcrossMosquesByNormalizedName(normalized_name, mosqueId);
+    const dupMatch = await findDuplicateStudentForWrite(qc, mosqueId, normalized_name);
     if (dupMatch) {
       return {
         status: "duplicate",
@@ -2102,36 +2507,36 @@ export async function addStudentAndRecordAttendanceFirestore(
       };
     }
 
-    const mosqueName = await resolveMosqueNameById(mosqueId);
+    const mosqueName = await resolveMosqueNameById(mosqueId, qc);
     const studentRef = doc(collection(db, "mosques", mosqueId, "students"));
     const attDocId = attendanceDocId(date, studentRef.id);
     const attRef = doc(db, "global_attendance", attDocId);
+    const legacyAttRef = doc(db, "mosques", mosqueId, "attendance", attDocId);
 
-    const batch = writeBatch(db);
-    batch.set(studentRef, {
-      mosqueId,
-      full_name,
-      normalized_name,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-      createdByUid: caller.uid,
-    });
-    batch.set(attRef, {
-      student_id: studentRef.id,
-      home_mosque_id: mosqueId,
-      recorded_mosque_id: mosqueId,
-      ...(mosqueName ? { home_mosque_name: mosqueName, recorded_mosque_name: mosqueName } : {}),
-      student_name: full_name.slice(0, STAFF_LIMITS.STUDENT_NAME_MAX),
-      attended_on: date,
-      recorded_by_uid: caller.uid,
-      recorded_by_name: caller.name,
-      recorded_by_email: caller.email,
-      createdAt: serverTimestamp(),
-    });
+    const buildLegacyBatch = () => {
+      const legacyBatch = writeBatch(db);
+      legacyBatch.set(studentRef, {
+        mosqueId,
+        full_name,
+        normalized_name,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+        createdByUid: caller.uid,
+      });
+      legacyBatch.set(legacyAttRef, {
+        mosqueId,
+        student_id: studentRef.id,
+        student_name: full_name.slice(0, STAFF_LIMITS.STUDENT_NAME_MAX),
+        attended_on: date,
+        recorded_by_uid: caller.uid,
+        recorded_by_name: caller.name,
+        recorded_by_email: caller.email,
+        createdAt: serverTimestamp(),
+      });
+      return legacyBatch;
+    };
 
-    try {
-      await runWithRetry(() => batch.commit());
-    } catch (writeErr) {
+    const handleGlobalWriteFailure = async (writeErr: unknown): Promise<void> => {
       await verifyTeacherEntryNotBlocked(mosqueId, caller.role);
       if (isPermissionDeniedError(writeErr)) {
         let globalUnavailable = false;
@@ -2143,32 +2548,75 @@ export async function addStudentAndRecordAttendanceFirestore(
           }
         }
         if (globalUnavailable) {
-          const legacyAttRef = doc(db, "mosques", mosqueId, "attendance", attDocId);
-          const legacyBatch = writeBatch(db);
-          legacyBatch.set(studentRef, {
-            mosqueId,
-            full_name,
-            normalized_name,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-            createdByUid: caller.uid,
-          });
-          legacyBatch.set(legacyAttRef, {
-            mosqueId,
-            student_id: studentRef.id,
-            student_name: full_name.slice(0, STAFF_LIMITS.STUDENT_NAME_MAX),
-            attended_on: date,
-            recorded_by_uid: caller.uid,
-            recorded_by_name: caller.name,
-            recorded_by_email: caller.email,
-            createdAt: serverTimestamp(),
-          });
-          await runWithRetry(() => legacyBatch.commit());
-        } else {
-          throw writeErr;
+          globalAttendanceUnsupported = true;
+          await runWithRetry(() => buildLegacyBatch().commit());
+          return;
         }
-      } else {
-        throw writeErr;
+      }
+      throw writeErr;
+    };
+
+    const bypass = shouldBypassGrace();
+    const onQueuedBackgroundError = async (err: unknown, usedLegacyDirectly: boolean) => {
+      if (!usedLegacyDirectly && isPermissionDeniedError(err)) {
+        try {
+          await handleGlobalWriteFailure(err);
+          return;
+        } catch (fallbackErr) {
+          rollbackStudentInCache(qc, mosqueId, studentRef.id);
+          rollbackAttendanceInCache(qc, mosqueId, date, attDocId);
+          toast.error(
+            fallbackErr instanceof ApiError ? fallbackErr.message : `تعذّر مزامنة حفظ ${full_name}`,
+          );
+          return;
+        }
+      }
+      rollbackStudentInCache(qc, mosqueId, studentRef.id);
+      rollbackAttendanceInCache(qc, mosqueId, date, attDocId);
+      toast.error(`تعذّر مزامنة حفظ ${full_name}، تحقق من الاتصال`);
+    };
+
+    if (globalAttendanceUnsupported) {
+      await raceWriteWithOfflineGrace(
+        runWithRetry(() => buildLegacyBatch().commit()),
+        {
+          bypassGrace: bypass,
+          onBackgroundError: (err) => onQueuedBackgroundError(err, true),
+        },
+      );
+    } else {
+      const batch = writeBatch(db);
+      batch.set(studentRef, {
+        mosqueId,
+        full_name,
+        normalized_name,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+        createdByUid: caller.uid,
+      });
+      batch.set(attRef, {
+        student_id: studentRef.id,
+        home_mosque_id: mosqueId,
+        recorded_mosque_id: mosqueId,
+        ...(mosqueName ? { home_mosque_name: mosqueName, recorded_mosque_name: mosqueName } : {}),
+        student_name: full_name.slice(0, STAFF_LIMITS.STUDENT_NAME_MAX),
+        attended_on: date,
+        recorded_by_uid: caller.uid,
+        recorded_by_name: caller.name,
+        recorded_by_email: caller.email,
+        createdAt: serverTimestamp(),
+      });
+
+      try {
+        await raceWriteWithOfflineGrace(
+          runWithRetry(() => batch.commit()),
+          {
+            bypassGrace: bypass,
+            onBackgroundError: (err) => onQueuedBackgroundError(err, false),
+          },
+        );
+      } catch (writeErr) {
+        await handleGlobalWriteFailure(writeErr);
       }
     }
 
@@ -2191,10 +2639,7 @@ export async function addStudentAndRecordAttendanceFirestore(
         ? [...old, createdStudent].sort((a, b) => a.full_name.localeCompare(b.full_name, "ar"))
         : old,
     );
-    const hadAttendanceCache = Array.isArray(qc.getQueryData(["attendance", mosqueId, date]));
-    if (!hadAttendanceCache) {
-      await qc.cancelQueries({ queryKey: ["attendance", mosqueId, date] });
-    }
+
     const createdDayRow: DayRow = {
       id: attDocId,
       student_id: createdStudent.id,
@@ -2205,18 +2650,10 @@ export async function addStudentAndRecordAttendanceFirestore(
       home_mosque_id: mosqueId,
       ...(mosqueName ? { home_mosque_name: mosqueName } : {}),
     };
-    qc.setQueryData<DayRow[]>(["attendance", mosqueId, date], (old) => {
-      if (!old) return [createdDayRow];
-      return old.some((r) => r.id === attDocId) ? old : [createdDayRow, ...old];
-    });
-    if (!hadAttendanceCache) {
-      void qc.invalidateQueries({ queryKey: ["attendance", mosqueId, date] });
-    }
+    updateQueryObserverIfReady<DayRow[]>(qc, ["attendance", mosqueId, date], (old) =>
+      old.some((r) => r.id === attDocId) ? old : [createdDayRow, ...old],
+    );
 
-    const hadMineCache = Array.isArray(qc.getQueryData(["my-day-recordings", mosqueId, date]));
-    if (!hadMineCache) {
-      await qc.cancelQueries({ queryKey: ["my-day-recordings", mosqueId, date] });
-    }
     const createdMineRow: StaffRecordingItem = {
       id: attDocId,
       teacherId: caller.uid,
@@ -2229,13 +2666,11 @@ export async function addStudentAndRecordAttendanceFirestore(
       homeMosqueId: mosqueId,
       ...(mosqueName ? { homeMosqueName: mosqueName } : {}),
     };
-    qc.setQueryData<StaffRecordingItem[]>(["my-day-recordings", mosqueId, date], (old) => {
-      if (!old) return [createdMineRow];
-      return old.some((r) => r.id === attDocId) ? old : [createdMineRow, ...old];
-    });
-    if (!hadMineCache) {
-      void qc.invalidateQueries({ queryKey: ["my-day-recordings", mosqueId, date] });
-    }
+    updateQueryObserverIfReady<StaffRecordingItem[]>(
+      qc,
+      ["my-day-recordings", mosqueId, date],
+      (old) => (old.some((r) => r.id === attDocId) ? old : [createdMineRow, ...old]),
+    );
 
     schedulePublicResultsSync(mosqueId);
 
@@ -2337,6 +2772,7 @@ export async function renameStudentFirestore(
   mosqueId: string,
   id: string,
   rawName: string,
+  qc?: QueryClient,
 ): Promise<
   | { status: "renamed"; full_name: string }
   | { status: "invalid" }
@@ -2346,11 +2782,11 @@ export async function renameStudentFirestore(
   if (!valid || full_name.split(" ").length < 2) return { status: "invalid" };
 
   const caller = await resolveCallerProfile();
-  await assertMosqueTeacherEntryAllowed(mosqueId, caller.role);
+  await assertMosqueTeacherEntryAllowed(mosqueId, caller.role, qc);
 
   const path = `mosques/${mosqueId}/students/${id}`;
   try {
-    const dupMatch = await findStudentAcrossMosquesByNormalizedName(normalized_name, mosqueId);
+    const dupMatch = await findDuplicateStudentForWrite(qc, mosqueId, normalized_name, id);
     if (dupMatch && dupMatch.student.id !== id) {
       const label =
         dupMatch.mosqueId !== mosqueId && dupMatch.mosqueName
@@ -2359,21 +2795,128 @@ export async function renameStudentFirestore(
       return { status: "duplicate", existing: label };
     }
 
-    await runWithRetry(() =>
-      updateDoc(doc(db, "mosques", mosqueId, "students", id), {
-        full_name,
-        normalized_name,
-        updatedAt: serverTimestamp(),
-      }),
+    await raceWriteWithOfflineGrace(
+      runWithRetry(() =>
+        updateDoc(doc(db, "mosques", mosqueId, "students", id), {
+          full_name,
+          normalized_name,
+          updatedAt: serverTimestamp(),
+        }),
+      ),
+      {
+        bypassGrace: shouldBypassGrace(),
+        onBackgroundError: () => {
+          toast.error(`تعذّر مزامنة تعديل اسم ${full_name}، تحقق من الاتصال`);
+        },
+      },
     );
+
+    if (qc) {
+      qc.setQueryData<Student[]>(["students", mosqueId], (old) =>
+        old
+          ? old
+              .map((s) => (s.id === id ? { ...s, full_name } : s))
+              .sort((a, b) => a.full_name.localeCompare(b.full_name, "ar"))
+          : old,
+      );
+      qc.setQueryData<Student[]>(["shared-students"], (old) =>
+        old
+          ? old
+              .map((s) => (s.id === id ? { ...s, full_name } : s))
+              .sort((a, b) => a.full_name.localeCompare(b.full_name, "ar"))
+          : old,
+      );
+      qc.setQueriesData<DayRow[]>({ queryKey: ["attendance", mosqueId] }, (old) =>
+        old ? old.map((r) => (r.student_id === id ? { ...r, full_name } : r)) : old,
+      );
+      qc.setQueriesData<StaffRecordingItem[]>(
+        { queryKey: ["my-day-recordings", mosqueId] },
+        (old) =>
+          old ? old.map((r) => (r.studentId === id ? { ...r, studentName: full_name } : r)) : old,
+      );
+    }
+
     schedulePublicResultsSync(mosqueId);
-    await syncRenameStudentToDatabase(mosqueId, id, full_name).catch(() => {});
+    void syncRenameStudentToDatabase(mosqueId, id, full_name).catch(() => {});
     return { status: "renamed", full_name };
   } catch (err) {
     if (err instanceof ApiError) throw err;
     await verifyTeacherEntryNotBlocked(mosqueId, caller.role);
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
+}
+
+export async function setStudentHiddenFromPublicFirestore(
+  mosqueId: string,
+  studentId: string,
+  hidden: boolean,
+  qc?: QueryClient,
+): Promise<{ persistedInFirestore: boolean }> {
+  const caller = await resolveCallerProfile();
+  if (caller.role !== "admin") {
+    throw new ApiError("إخفاء وإظهار الطلاب للعامة متاح للمدير فقط", 403);
+  }
+
+  // Persist locally first so an ephemeral server restart never wipes out hidden teachers on this device.
+  mergeLocalHiddenStudentId(mosqueId, studentId, hidden);
+
+  let persistedInFirestore = false;
+  try {
+    await runWithRetry(() =>
+      updateDoc(doc(db, "mosques", mosqueId, "students", studentId), {
+        hidden_from_public: hidden,
+        updatedAt: serverTimestamp(),
+      }),
+    );
+    persistedInFirestore = true;
+    // Once Firestore confirms the field permanently, local backup is no longer required for this student.
+    mergeLocalHiddenStudentId(mosqueId, studentId, false);
+  } catch (err) {
+    if (!isPermissionDeniedError(err)) {
+      console.warn("Firestore hidden_from_public update failed:", err);
+    }
+  }
+
+  // Mirror to backend API best-effort (used by SQL DB deployments and as fallback when rules aren't deployed yet).
+  try {
+    const token = (await getQuickFirebaseIdToken()) ?? (await getFirebaseIdToken());
+    const mosqueName = await resolveMosqueNameById(mosqueId, qc);
+    const headers: Record<string, string> = {};
+    if (token) {
+      headers["Authorization"] = `Bearer ${token}`;
+    }
+    await apiJson("/api/students", {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({
+        id: studentId,
+        mosqueId,
+        ...(mosqueName ? { mosqueName } : {}),
+        hiddenFromPublic: hidden,
+      }),
+    });
+  } catch (err) {
+    if (!persistedInFirestore) {
+      console.warn("Server hidden_from_public mirror failed:", err);
+    }
+  }
+
+  updateCachedHiddenStudentId(mosqueId, studentId, hidden);
+
+  if (qc) {
+    const patchStudent = (s: Student): Student =>
+      s.id === studentId ? { ...s, hidden_from_public: hidden || undefined } : s;
+    qc.setQueryData<Student[]>(["students", mosqueId], (old) =>
+      old ? old.map(patchStudent) : old,
+    );
+    qc.setQueryData<Student[]>(["shared-students"], (old) => (old ? old.map(patchStudent) : old));
+    qc.setQueryData<Student[]>(["shared-students", "with-hidden"], (old) =>
+      old ? old.map(patchStudent) : old,
+    );
+  }
+
+  await syncPublicResultsForMosque(mosqueId);
+  return { persistedInFirestore };
 }
 
 export async function deleteStudentFirestore(mosqueId: string, id: string): Promise<void> {
@@ -2431,6 +2974,7 @@ export async function deleteStudentFirestore(mosqueId: string, id: string): Prom
       await runWithRetry(() => batch.commit());
     }
     await runWithRetry(() => deleteDoc(doc(db, "mosques", mosqueId, "students", id)));
+    updateCachedHiddenStudentId(mosqueId, id, false);
     await syncPublicResultsForMosque(mosqueId);
     await syncDeleteToDatabase("/api/students", {
       id,
@@ -2442,6 +2986,318 @@ export async function deleteStudentFirestore(mosqueId: string, id: string): Prom
   } catch (err) {
     if (err instanceof ApiError) throw err;
     handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
+export async function mergeStudentsFirestore(
+  qc: QueryClient,
+  input: {
+    targetStudent: { id: string; mosqueId: string; full_name: string; created_at?: string };
+    sourceStudents: ReadonlyArray<{ id: string; mosqueId: string; full_name: string }>;
+    targetName: string;
+  },
+): Promise<{
+  mergedCount: number;
+  migratedAttendanceCount: number;
+  totalAttendanceDays: number;
+  targetStudent: Student;
+}> {
+  const caller = await resolveCallerProfile();
+  if (caller.role !== "admin" || !caller.isPrimaryAdmin) {
+    throw new ApiError("دمج أسماء الطلاب متاح للمدير الأساسي فقط", 403);
+  }
+
+  const allSelected = [input.targetStudent, ...input.sourceStudents];
+  const uniqueSelected = Array.from(new Map(allSelected.map((s) => [s.id, s])).values());
+  const targetMosqueId = input.targetStudent.mosqueId;
+  let path = `mosques/${targetMosqueId}/students/${input.targetStudent.id}`;
+
+  try {
+    const [allKnownStudents, globalSnaps, legacySnaps] = await Promise.all([
+      fetchSharedStudentsFirestore(targetMosqueId),
+      globalAttendanceUnsupported
+        ? Promise.resolve(uniqueSelected.map(() => null))
+        : Promise.all(
+            uniqueSelected.map((s) =>
+              getDocs(
+                query(collection(db, "global_attendance"), where("student_id", "==", s.id)),
+              ).catch((err) => {
+                if (isPermissionDeniedError(err)) return null;
+                throw err;
+              }),
+            ),
+          ),
+      Promise.all(
+        uniqueSelected.map((s) =>
+          getDocs(
+            query(
+              collection(db, "mosques", s.mosqueId, "attendance"),
+              where("student_id", "==", s.id),
+            ),
+          ),
+        ),
+      ),
+    ]);
+
+    const attendanceRecords: MergeAttendanceRecord[] = [];
+    const docRefByDeleteKey = new Map<string, ReturnType<typeof doc>>();
+
+    for (const snap of globalSnaps) {
+      if (!snap) continue;
+      for (const d of snap.docs) {
+        const data = d.data();
+        const studentId = String(data["student_id"] ?? "");
+        const attendedOn = String(data["attended_on"] ?? "");
+        if (!studentId || !attendedOn) continue;
+        const email = String(data["recorded_by_email"] ?? "");
+        attendanceRecords.push({
+          docId: d.id,
+          studentId,
+          attendedOn,
+          homeMosqueId: typeof data["home_mosque_id"] === "string" ? data["home_mosque_id"] : "",
+          recordedMosqueId:
+            typeof data["recorded_mosque_id"] === "string" ? data["recorded_mosque_id"] : "",
+          recordedMosqueName:
+            typeof data["recorded_mosque_name"] === "string" ? data["recorded_mosque_name"] : "",
+          recordedByName:
+            typeof data["recorded_by_name"] === "string" ? data["recorded_by_name"] : "",
+          recordedByUsername: email ? deriveUsernameFromEmail(email) : "",
+          createdAt: toIsoString(data["createdAt"]),
+          storage: "global",
+        });
+        docRefByDeleteKey.set(`global::${d.id}`, d.ref);
+      }
+    }
+
+    legacySnaps.forEach((snap, idx) => {
+      const mId = uniqueSelected[idx]?.mosqueId ?? targetMosqueId;
+      for (const d of snap.docs) {
+        const data = d.data();
+        const studentId = String(data["student_id"] ?? "");
+        const attendedOn = String(data["attended_on"] ?? "");
+        if (!studentId || !attendedOn) continue;
+        const email = String(data["recorded_by_email"] ?? "");
+        attendanceRecords.push({
+          docId: d.id,
+          studentId,
+          attendedOn,
+          homeMosqueId: mId,
+          recordedMosqueId: mId,
+          recordedByName:
+            typeof data["recorded_by_name"] === "string" ? data["recorded_by_name"] : "",
+          recordedByUsername: email ? deriveUsernameFromEmail(email) : "",
+          createdAt: toIsoString(data["createdAt"]),
+          storage: "legacy",
+          legacyMosqueId: mId,
+        });
+        docRefByDeleteKey.set(`legacy:${mId}:${d.id}`, d.ref);
+      }
+    });
+
+    const knownStudents = allKnownStudents.map((s) => ({
+      id: s.id,
+      mosqueId: s.homeMosqueId ?? targetMosqueId,
+      full_name: s.full_name,
+    }));
+
+    const plan = planStudentMerge({
+      targetStudent: input.targetStudent,
+      allSelectedStudents: uniqueSelected,
+      desiredName: input.targetName,
+      knownStudents,
+      attendanceRecords,
+    });
+    if (!plan.ok) {
+      throw new ApiError(plan.message, plan.reason === "duplicate_name" ? 409 : 400);
+    }
+
+    // 1. Update surviving student's name if changed
+    if (plan.needsRename) {
+      await runWithRetry(() =>
+        updateDoc(doc(db, "mosques", plan.targetMosqueId, "students", plan.targetStudentId), {
+          full_name: plan.targetFullName,
+          normalized_name: plan.targetNormalizedName,
+          updatedAt: serverTimestamp(),
+        }),
+      );
+    }
+
+    // 2. Migrate unique attendance dates from duplicate students onto surviving student
+    if (plan.attendanceToCreate.length > 0) {
+      const targetHomeMosqueName = await resolveMosqueNameById(plan.targetMosqueId, qc);
+      let globalBlocked = globalAttendanceUnsupported;
+
+      await runInParallelChunks(
+        plan.attendanceToCreate,
+        CONCURRENT_WRITE_CHUNK_SIZE,
+        async (item) => {
+          const recMosqueId = item.recordedMosqueId || plan.targetMosqueId;
+          const recMosqueName =
+            item.recordedMosqueName || (await resolveMosqueNameById(recMosqueId, qc));
+
+          const writeLegacy = async () => {
+            path = `mosques/${plan.targetMosqueId}/attendance`;
+            const legacyRef = doc(db, "mosques", plan.targetMosqueId, "attendance", item.docId);
+            try {
+              await runWithRetry(() =>
+                setDoc(legacyRef, {
+                  mosqueId: plan.targetMosqueId,
+                  student_id: plan.targetStudentId,
+                  student_name: plan.targetFullName.slice(0, STAFF_LIMITS.STUDENT_NAME_MAX),
+                  attended_on: item.attendedOn,
+                  recorded_by_uid: caller.uid,
+                  recorded_by_name: caller.name,
+                  recorded_by_email: caller.email,
+                  createdAt: serverTimestamp(),
+                }),
+              );
+            } catch (legacyErr) {
+              const checkSnap = await getDoc(legacyRef).catch(() => null);
+              if (!checkSnap?.exists()) throw legacyErr;
+            }
+          };
+
+          if (globalBlocked) {
+            await writeLegacy();
+            return;
+          }
+
+          path = "global_attendance";
+          const globalRef = doc(db, "global_attendance", item.docId);
+          try {
+            await runWithRetry(() =>
+              setDoc(globalRef, {
+                student_id: plan.targetStudentId,
+                home_mosque_id: plan.targetMosqueId,
+                recorded_mosque_id: recMosqueId,
+                ...(targetHomeMosqueName ? { home_mosque_name: targetHomeMosqueName } : {}),
+                ...(recMosqueName ? { recorded_mosque_name: recMosqueName } : {}),
+                student_name: plan.targetFullName.slice(0, STAFF_LIMITS.STUDENT_NAME_MAX),
+                attended_on: item.attendedOn,
+                recorded_by_uid: caller.uid,
+                recorded_by_name: caller.name,
+                recorded_by_email: caller.email,
+                createdAt: serverTimestamp(),
+              }),
+            );
+          } catch (err) {
+            let globalReadable = false;
+            try {
+              const checkSnap = await getDoc(globalRef);
+              if (checkSnap.exists()) return;
+              globalReadable = true;
+            } catch (probeErr) {
+              if (isPermissionDeniedError(probeErr) && isPermissionDeniedError(err)) {
+                globalBlocked = true;
+                globalAttendanceUnsupported = true;
+                await writeLegacy();
+                return;
+              }
+            }
+            if (globalReadable || !isPermissionDeniedError(err)) {
+              throw err;
+            }
+          }
+        },
+      );
+    }
+
+    // 3. Delete duplicate attendance records and duplicate student documents
+    const deleteRefs: Array<ReturnType<typeof doc>> = [];
+    for (const del of plan.docsToDelete) {
+      const key = `${del.storage}:${del.legacyMosqueId ?? ""}:${del.docId}`;
+      const ref = docRefByDeleteKey.get(key);
+      if (ref) deleteRefs.push(ref);
+    }
+    for (const src of plan.sourceStudents) {
+      deleteRefs.push(doc(db, "mosques", src.mosqueId, "students", src.id));
+    }
+
+    for (let i = 0; i < deleteRefs.length; i += DELETE_BATCH_LIMIT) {
+      const batch = writeBatch(db);
+      for (const ref of deleteRefs.slice(i, i + DELETE_BATCH_LIMIT)) {
+        batch.delete(ref);
+      }
+      await runWithRetry(() => batch.commit());
+    }
+
+    // 4. Sync public leaderboards for all affected mosques
+    const affectedMosqueIds = Array.from(
+      new Set([plan.targetMosqueId, ...plan.sourceStudents.map((s) => s.mosqueId)]),
+    );
+    await Promise.all(affectedMosqueIds.map((mId) => syncPublicResultsForMosque(mId)));
+
+    const targetHomeMosqueName = await resolveMosqueNameById(plan.targetMosqueId, qc);
+    const cachedMosque = (
+      qc.getQueryData<PublicMosqueSummary[]>(["mosques"]) ?? publicMosquesCache.peek()
+    )?.find((m) => m.id === plan.targetMosqueId);
+    const targetHomeMosqueSlug = cachedMosque?.slug ?? "";
+
+    // 5. Sync merge to PostgreSQL / server database
+    await syncMergeStudentsToDatabase({
+      mosqueId: plan.targetMosqueId,
+      ...(targetHomeMosqueName ? { mosqueName: targetHomeMosqueName } : {}),
+      ...(targetHomeMosqueSlug ? { mosqueSlug: targetHomeMosqueSlug } : {}),
+      targetStudentId: plan.targetStudentId,
+      targetName: plan.targetFullName,
+      sourceStudents: plan.sourceStudents.map((s) => ({ id: s.id, mosqueId: s.mosqueId })),
+      migratedAttendance: plan.attendanceToCreate.map((a) => ({
+        attendedOn: a.attendedOn,
+        recordedMosqueId: a.recordedMosqueId,
+        ...(a.recordedByName ? { recordedByName: a.recordedByName } : {}),
+        ...(a.recordedByUsername ? { recordedByUsername: a.recordedByUsername } : {}),
+        ...(a.createdAt ? { createdAt: a.createdAt } : {}),
+      })),
+    });
+
+    const sourceIdSet = new Set(plan.sourceStudents.map((s) => s.id));
+    for (const src of plan.sourceStudents) {
+      updateCachedHiddenStudentId(src.mosqueId, src.id, false);
+    }
+    const updatedTargetStudent: Student = {
+      id: plan.targetStudentId,
+      full_name: plan.targetFullName,
+      created_at: input.targetStudent.created_at ?? new Date().toISOString(),
+      homeMosqueId: plan.targetMosqueId,
+      ...(targetHomeMosqueName ? { homeMosqueName: targetHomeMosqueName } : {}),
+    };
+
+    for (const mId of affectedMosqueIds) {
+      qc.setQueryData<Student[]>(["students", mId], (old) => {
+        if (!old) return old;
+        return old
+          .filter((s) => !sourceIdSet.has(s.id))
+          .map((s) =>
+            s.id === plan.targetStudentId ? { ...s, full_name: plan.targetFullName } : s,
+          )
+          .sort((a, b) => a.full_name.localeCompare(b.full_name, "ar"));
+      });
+    }
+    qc.setQueryData<Student[]>(["shared-students"], (old) => {
+      if (!old) return old;
+      return old
+        .filter((s) => !sourceIdSet.has(s.id))
+        .map((s) => (s.id === plan.targetStudentId ? { ...s, full_name: plan.targetFullName } : s))
+        .sort((a, b) => a.full_name.localeCompare(b.full_name, "ar"));
+    });
+
+    void qc.invalidateQueries({ queryKey: ["students"] });
+    void qc.invalidateQueries({ queryKey: ["shared-students"] });
+    void qc.invalidateQueries({ queryKey: ["attendance"] });
+    void qc.invalidateQueries({ queryKey: ["student-attendance"] });
+    void qc.invalidateQueries({ queryKey: ["my-day-recordings"] });
+    void qc.invalidateQueries({ queryKey: ["public-results"] });
+    void qc.invalidateQueries({ queryKey: ["platform-overview"] });
+
+    return {
+      mergedCount: plan.sourceStudents.length,
+      migratedAttendanceCount: plan.attendanceToCreate.length,
+      totalAttendanceDays: plan.totalUniqueDates,
+      targetStudent: updatedTargetStudent,
+    };
+  } catch (err) {
+    if (err instanceof ApiError) throw err;
+    handleFirestoreError(err, OperationType.WRITE, path);
   }
 }
 
@@ -2464,16 +3320,52 @@ export async function fetchDayAttendanceFirestore(
 ): Promise<DayRow[]> {
   let path = "global_attendance";
   try {
-    const snap = await getDocs(
-      query(collection(db, "global_attendance"), where("recorded_mosque_id", "==", mosqueId)),
-    ).catch((err) => {
-      if (isPermissionDeniedError(err)) return null;
-      throw err;
-    });
+    let snap = null;
+    if (!globalAttendanceUnsupported) {
+      const cachedProfile = auth.currentUser ? getCachedCallerProfile(auth.currentUser.uid) : null;
+      if (!dayAttendanceCompoundUnsupported) {
+        snap = await getDocs(
+          query(
+            collection(db, "global_attendance"),
+            where("recorded_mosque_id", "==", mosqueId),
+            where("attended_on", "==", date),
+          ),
+        ).catch((err) => {
+          if (isMissingIndexError(err)) {
+            dayAttendanceCompoundUnsupported = true;
+            return "MISSING_INDEX" as const;
+          }
+          if (isPermissionDeniedError(err)) return null;
+          throw err;
+        });
+      } else {
+        snap = "MISSING_INDEX" as const;
+      }
+
+      if (snap === "MISSING_INDEX") {
+        snap = await getDocs(
+          cachedProfile?.isPrimaryAdmin
+            ? query(collection(db, "global_attendance"), where("attended_on", "==", date))
+            : query(
+                collection(db, "global_attendance"),
+                where("recorded_mosque_id", "==", mosqueId),
+              ),
+        ).catch((err) => {
+          if (isPermissionDeniedError(err)) return null;
+          throw err;
+        });
+      }
+    }
 
     if (snap) {
       return snap.docs
-        .filter((d) => String(d.data()["attended_on"] ?? "") === date)
+        .filter((d) => {
+          const data = d.data();
+          return (
+            String(data["attended_on"] ?? "") === date &&
+            String(data["recorded_mosque_id"] ?? mosqueId) === mosqueId
+          );
+        })
         .map((d) => {
           const data = d.data();
           const email = String(data["recorded_by_email"] ?? "");
@@ -2523,12 +3415,36 @@ export async function fetchStudentAttendanceFirestore(
 ): Promise<AttendanceRow[]> {
   let path = "global_attendance";
   try {
-    const snap = await getDocs(
-      query(collection(db, "global_attendance"), where("home_mosque_id", "==", mosqueId)),
-    ).catch((err) => {
-      if (isPermissionDeniedError(err)) return null;
-      throw err;
-    });
+    let snap = null;
+    if (!globalAttendanceUnsupported) {
+      if (!studentAttCompoundUnsupported) {
+        snap = await getDocs(
+          query(
+            collection(db, "global_attendance"),
+            where("home_mosque_id", "==", mosqueId),
+            where("student_id", "==", studentId),
+          ),
+        ).catch((err) => {
+          if (isMissingIndexError(err)) {
+            studentAttCompoundUnsupported = true;
+            return "MISSING_INDEX" as const;
+          }
+          if (isPermissionDeniedError(err)) return null;
+          throw err;
+        });
+      } else {
+        snap = "MISSING_INDEX" as const;
+      }
+
+      if (snap === "MISSING_INDEX") {
+        snap = await getDocs(
+          query(collection(db, "global_attendance"), where("home_mosque_id", "==", mosqueId)),
+        ).catch((err) => {
+          if (isPermissionDeniedError(err)) return null;
+          throw err;
+        });
+      }
+    }
 
     if (snap) {
       return snap.docs
@@ -2585,12 +3501,14 @@ export async function fetchAllAttendanceFirestore(
 ): Promise<AttendanceRow[]> {
   let path = "global_attendance";
   try {
-    const snap = await getDocs(
-      query(collection(db, "global_attendance"), where("home_mosque_id", "==", mosqueId)),
-    ).catch((err) => {
-      if (isPermissionDeniedError(err)) return null;
-      throw err;
-    });
+    const snap = globalAttendanceUnsupported
+      ? null
+      : await getDocs(
+          query(collection(db, "global_attendance"), where("home_mosque_id", "==", mosqueId)),
+        ).catch((err) => {
+          if (isPermissionDeniedError(err)) return null;
+          throw err;
+        });
 
     const rows: AttendanceRow[] = snap
       ? snap.docs.map((d) => {
@@ -2644,6 +3562,7 @@ export async function recordAttendanceFirestore(
   const docId = attendanceDocId(date, student.id);
   let path = `global_attendance/${docId}`;
   const ref = doc(db, "global_attendance", docId);
+  const legacyRef = doc(db, "mosques", mosqueId, "attendance", docId);
 
   const cachedDay = qc.getQueryData<DayRow[]>(["attendance", mosqueId, date]);
   if (cachedDay?.some((r) => r.id === docId || r.student_id === student.id)) {
@@ -2657,59 +3576,92 @@ export async function recordAttendanceFirestore(
   const [homeMosqueName, recordedMosqueName] = await Promise.all([
     student.homeMosqueName
       ? Promise.resolve(student.homeMosqueName)
-      : resolveMosqueNameById(homeMosqueId),
-    resolveMosqueNameById(mosqueId),
+      : resolveMosqueNameById(homeMosqueId, qc),
+    resolveMosqueNameById(mosqueId, qc),
   ]);
 
-  try {
+  const bypass = shouldBypassGrace();
+  const writeLegacyRecord = async () => {
+    if (homeMosqueId !== mosqueId) {
+      throw new ApiError("لتسجيل حضور طالب من مسجد آخر، يجب نشر قواعد Firestore المحدثة أولاً", 403);
+    }
+    path = `mosques/${mosqueId}/attendance/${docId}`;
     try {
-      await runWithRetry(() =>
-        setDoc(ref, {
-          student_id: student.id,
-          home_mosque_id: homeMosqueId,
-          recorded_mosque_id: mosqueId,
-          ...(homeMosqueName ? { home_mosque_name: homeMosqueName } : {}),
-          ...(recordedMosqueName ? { recorded_mosque_name: recordedMosqueName } : {}),
-          student_name: student.full_name.slice(0, STAFF_LIMITS.STUDENT_NAME_MAX),
-          attended_on: date,
-          recorded_by_uid: caller.uid,
-          recorded_by_name: caller.name,
-          recorded_by_email: caller.email,
-          createdAt: serverTimestamp(),
-        }),
+      await raceWriteWithOfflineGrace(
+        runWithRetry(() =>
+          setDoc(legacyRef, {
+            mosqueId,
+            student_id: student.id,
+            student_name: student.full_name.slice(0, STAFF_LIMITS.STUDENT_NAME_MAX),
+            attended_on: date,
+            recorded_by_uid: caller.uid,
+            recorded_by_name: caller.name,
+            recorded_by_email: caller.email,
+            createdAt: serverTimestamp(),
+          }),
+        ),
+        {
+          bypassGrace: bypass,
+          onBackgroundError: async (legacyErr) => {
+            const legacySnap = await getDoc(legacyRef).catch(() => null);
+            if (legacySnap?.exists()) return;
+            rollbackAttendanceInCache(qc, mosqueId, date, docId);
+            toast.error(
+              legacyErr instanceof ApiError
+                ? legacyErr.message
+                : `تعذّر مزامنة حضور ${student.full_name}`,
+            );
+          },
+        },
       );
-    } catch (writeErr) {
-      await verifyTeacherEntryNotBlocked(mosqueId, caller.role);
-
-      // Existing doc fails `allow update: if false;` -> duplicate across ANY mosque on the same day.
-      // If `getDoc` ALSO returns permission-denied, `global_attendance` rules are not deployed yet.
-      let globalReadable = false;
-      try {
-        const checkSnap = await getDoc(ref);
-        if (checkSnap.exists()) {
-          return "duplicate";
-        }
-        globalReadable = true;
-      } catch (probeErr) {
-        if (!isPermissionDeniedError(probeErr)) {
-          throw writeErr;
-        }
+      return "recorded" as const;
+    } catch (legacyErr) {
+      const legacySnap = await getDoc(legacyRef).catch(() => null);
+      if (legacySnap?.exists()) {
+        return "duplicate" as const;
       }
+      await verifyTeacherEntryNotBlocked(mosqueId, caller.role);
+      throw legacyErr;
+    }
+  };
 
-      if (!globalReadable && isPermissionDeniedError(writeErr)) {
-        if (homeMosqueId !== mosqueId) {
-          throw new ApiError(
-            "لتسجيل حضور طالب من مسجد آخر، يجب نشر قواعد Firestore المحدثة أولاً",
-            403,
-          );
-        }
-        path = `mosques/${mosqueId}/attendance/${docId}`;
-        const legacyRef = doc(db, "mosques", mosqueId, "attendance", docId);
-        try {
-          await runWithRetry(() =>
-            setDoc(legacyRef, {
-              mosqueId,
+  const handleGlobalWriteError = async (writeErr: unknown): Promise<"recorded" | "duplicate"> => {
+    await verifyTeacherEntryNotBlocked(mosqueId, caller.role);
+
+    let globalReadable = false;
+    try {
+      const checkSnap = await getDoc(ref);
+      if (checkSnap.exists()) {
+        return "duplicate";
+      }
+      globalReadable = true;
+    } catch (probeErr) {
+      if (!isPermissionDeniedError(probeErr)) {
+        throw writeErr;
+      }
+    }
+
+    if (!globalReadable && isPermissionDeniedError(writeErr)) {
+      globalAttendanceUnsupported = true;
+      return writeLegacyRecord();
+    }
+    throw writeErr;
+  };
+
+  try {
+    if (globalAttendanceUnsupported) {
+      const status = await writeLegacyRecord();
+      if (status === "duplicate") return "duplicate";
+    } else {
+      try {
+        await raceWriteWithOfflineGrace(
+          runWithRetry(() =>
+            setDoc(ref, {
               student_id: student.id,
+              home_mosque_id: homeMosqueId,
+              recorded_mosque_id: mosqueId,
+              ...(homeMosqueName ? { home_mosque_name: homeMosqueName } : {}),
+              ...(recordedMosqueName ? { recorded_mosque_name: recordedMosqueName } : {}),
               student_name: student.full_name.slice(0, STAFF_LIMITS.STUDENT_NAME_MAX),
               attended_on: date,
               recorded_by_uid: caller.uid,
@@ -2717,17 +3669,29 @@ export async function recordAttendanceFirestore(
               recorded_by_email: caller.email,
               createdAt: serverTimestamp(),
             }),
-          );
-        } catch (legacyErr) {
-          const legacySnap = await getDoc(legacyRef).catch(() => null);
-          if (legacySnap?.exists()) {
-            return "duplicate";
-          }
-          await verifyTeacherEntryNotBlocked(mosqueId, caller.role);
-          throw legacyErr;
-        }
-      } else {
-        throw writeErr;
+          ),
+          {
+            bypassGrace: bypass,
+            onBackgroundError: async (err) => {
+              try {
+                const fallbackOutcome = await handleGlobalWriteError(err);
+                if (fallbackOutcome === "duplicate") {
+                  toast.info(`${student.full_name} مسجّل حضوره اليوم مسبقاً`);
+                }
+              } catch (fallbackErr) {
+                rollbackAttendanceInCache(qc, mosqueId, date, docId);
+                toast.error(
+                  fallbackErr instanceof ApiError
+                    ? fallbackErr.message
+                    : `تعذّر مزامنة حضور ${student.full_name}`,
+                );
+              }
+            },
+          },
+        );
+      } catch (writeErr) {
+        const outcome = await handleGlobalWriteError(writeErr);
+        if (outcome === "duplicate") return "duplicate";
       }
     }
 
@@ -2742,23 +3706,10 @@ export async function recordAttendanceFirestore(
       home_mosque_id: homeMosqueId,
       ...(homeMosqueName ? { home_mosque_name: homeMosqueName } : {}),
     };
+    updateQueryObserverIfReady<DayRow[]>(qc, ["attendance", mosqueId, date], (old) =>
+      old.some((r) => r.id === docId) ? old : [createdRow, ...old],
+    );
 
-    const hadAttendanceCache = Array.isArray(qc.getQueryData(["attendance", mosqueId, date]));
-    if (!hadAttendanceCache) {
-      await qc.cancelQueries({ queryKey: ["attendance", mosqueId, date] });
-    }
-    qc.setQueryData<DayRow[]>(["attendance", mosqueId, date], (old) => {
-      if (!old) return [createdRow];
-      return old.some((r) => r.id === docId) ? old : [createdRow, ...old];
-    });
-    if (!hadAttendanceCache) {
-      void qc.invalidateQueries({ queryKey: ["attendance", mosqueId, date] });
-    }
-
-    const hadMineCache = Array.isArray(qc.getQueryData(["my-day-recordings", mosqueId, date]));
-    if (!hadMineCache) {
-      await qc.cancelQueries({ queryKey: ["my-day-recordings", mosqueId, date] });
-    }
     const createdMineRow: StaffRecordingItem = {
       id: docId,
       teacherId: caller.uid,
@@ -2771,13 +3722,12 @@ export async function recordAttendanceFirestore(
       homeMosqueId,
       ...(homeMosqueName ? { homeMosqueName } : {}),
     };
-    qc.setQueryData<StaffRecordingItem[]>(["my-day-recordings", mosqueId, date], (old) => {
-      if (!old) return [createdMineRow];
-      return old.some((r) => r.id === docId) ? old : [createdMineRow, ...old];
-    });
-    if (!hadMineCache) {
-      void qc.invalidateQueries({ queryKey: ["my-day-recordings", mosqueId, date] });
-    }
+    updateQueryObserverIfReady<StaffRecordingItem[]>(
+      qc,
+      ["my-day-recordings", mosqueId, date],
+      (old) => (old.some((r) => r.id === docId) ? old : [createdMineRow, ...old]),
+    );
+
     schedulePublicResultsSync(mosqueId);
     if (homeMosqueId !== mosqueId && caller.isPrimaryAdmin) {
       schedulePublicResultsSync(homeMosqueId);
@@ -3255,7 +4205,7 @@ export async function deleteAttendanceFirestore(
   const legacyRef = doc(db, "mosques", mosqueId, "attendance", id);
   try {
     const [preGlobalSnap, preLegacySnap, mosqueSnap] = await Promise.all([
-      getDoc(globalRef).catch(() => null),
+      globalAttendanceUnsupported ? Promise.resolve(null) : getDoc(globalRef).catch(() => null),
       getDoc(legacyRef).catch(() => null),
       getDoc(doc(db, "mosques", mosqueId)).catch(() => null),
     ]);
@@ -3288,27 +4238,33 @@ export async function deleteAttendanceFirestore(
     }
 
     let deletedGlobal = false;
-    try {
-      await runWithRetry(() => deleteDoc(globalRef));
-      deletedGlobal = true;
-    } catch (globalErr) {
-      if (!isPermissionDeniedError(globalErr)) {
-        throw globalErr;
-      }
-      let existingGlobal = false;
-      try {
-        const snap = await getDoc(globalRef);
-        existingGlobal = snap.exists();
-      } catch (probeErr) {
-        if (!isPermissionDeniedError(probeErr)) {
-          throw globalErr;
-        }
-      }
-      if (existingGlobal) {
-        throw globalErr;
-      }
+    if (globalAttendanceUnsupported) {
       path = `mosques/${mosqueId}/attendance/${id}`;
       await runWithRetry(() => deleteDoc(legacyRef));
+    } else {
+      try {
+        await runWithRetry(() => deleteDoc(globalRef));
+        deletedGlobal = true;
+      } catch (globalErr) {
+        if (!isPermissionDeniedError(globalErr)) {
+          throw globalErr;
+        }
+        let existingGlobal = false;
+        try {
+          const snap = await getDoc(globalRef);
+          existingGlobal = snap.exists();
+        } catch (probeErr) {
+          if (!isPermissionDeniedError(probeErr)) {
+            throw globalErr;
+          }
+          globalAttendanceUnsupported = true;
+        }
+        if (existingGlobal) {
+          throw globalErr;
+        }
+        path = `mosques/${mosqueId}/attendance/${id}`;
+        await runWithRetry(() => deleteDoc(legacyRef));
+      }
     }
 
     if (deletedGlobal) {
@@ -3326,7 +4282,10 @@ export async function deleteAttendanceFirestore(
     });
 
     if (qc) {
-      qc.setQueriesData<DayRow[]>({ queryKey: ["attendance", mosqueId] }, (old) =>
+      qc.setQueriesData<DayRow[]>({ queryKey: ["attendance"] }, (old) =>
+        old ? old.filter((r) => r.id !== id) : old,
+      );
+      qc.setQueriesData<AttendanceRow[]>({ queryKey: ["student-attendance"] }, (old) =>
         old ? old.filter((r) => r.id !== id) : old,
       );
       qc.setQueriesData<StaffRecordingItem[]>(
@@ -3335,6 +4294,9 @@ export async function deleteAttendanceFirestore(
       );
     }
     schedulePublicResultsSync(mosqueId);
+    if (homeMosqueId && homeMosqueId !== mosqueId) {
+      schedulePublicResultsSync(homeMosqueId);
+    }
   } catch (err) {
     if (err instanceof ApiError) throw err;
     await verifyTeacherEntryNotBlocked(mosqueId, caller.role);
@@ -3349,12 +4311,36 @@ export async function listMyDayRecordingsFirestore(
   const caller = await resolveCallerProfile();
   let path = "global_attendance";
   try {
-    const snap = await getDocs(
-      query(collection(db, "global_attendance"), where("recorded_by_uid", "==", caller.uid)),
-    ).catch((err) => {
-      if (isPermissionDeniedError(err)) return null;
-      throw err;
-    });
+    let snap = null;
+    if (!globalAttendanceUnsupported) {
+      if (!myDayCompoundUnsupported) {
+        snap = await getDocs(
+          query(
+            collection(db, "global_attendance"),
+            where("recorded_by_uid", "==", caller.uid),
+            where("attended_on", "==", date),
+          ),
+        ).catch((err) => {
+          if (isMissingIndexError(err)) {
+            myDayCompoundUnsupported = true;
+            return "MISSING_INDEX" as const;
+          }
+          if (isPermissionDeniedError(err)) return null;
+          throw err;
+        });
+      } else {
+        snap = "MISSING_INDEX" as const;
+      }
+
+      if (snap === "MISSING_INDEX") {
+        snap = await getDocs(
+          query(collection(db, "global_attendance"), where("recorded_by_uid", "==", caller.uid)),
+        ).catch((err) => {
+          if (isPermissionDeniedError(err)) return null;
+          throw err;
+        });
+      }
+    }
 
     if (snap) {
       return snap.docs
@@ -3384,12 +4370,30 @@ export async function listMyDayRecordingsFirestore(
     }
 
     path = `mosques/${mosqueId}/attendance`;
-    const legacySnap = await getDocs(
-      query(
-        collection(db, "mosques", mosqueId, "attendance"),
-        where("recorded_by_uid", "==", caller.uid),
-      ),
-    );
+    let legacySnap = null;
+    if (!myDayLegacyCompoundUnsupported) {
+      legacySnap = await getDocs(
+        query(
+          collection(db, "mosques", mosqueId, "attendance"),
+          where("recorded_by_uid", "==", caller.uid),
+          where("attended_on", "==", date),
+        ),
+      ).catch((err) => {
+        if (isMissingIndexError(err)) {
+          myDayLegacyCompoundUnsupported = true;
+          return null;
+        }
+        throw err;
+      });
+    }
+    if (!legacySnap) {
+      legacySnap = await getDocs(
+        query(
+          collection(db, "mosques", mosqueId, "attendance"),
+          where("recorded_by_uid", "==", caller.uid),
+        ),
+      );
+    }
     return legacySnap.docs
       .map((d) => {
         const data = d.data();
@@ -3423,12 +4427,36 @@ export async function listTeacherDayRecordingsFirestore(
   try {
     const accountSnap = await getDoc(doc(db, "staff_accounts", staffAccountId));
     path = "global_attendance";
-    const globalDaySnap = await getDocs(
-      query(collection(db, "global_attendance"), where("recorded_mosque_id", "==", mosqueId)),
-    ).catch((err) => {
-      if (isPermissionDeniedError(err)) return null;
-      throw err;
-    });
+    let globalDaySnap = null;
+    if (!globalAttendanceUnsupported) {
+      if (!dayAttendanceCompoundUnsupported) {
+        globalDaySnap = await getDocs(
+          query(
+            collection(db, "global_attendance"),
+            where("recorded_mosque_id", "==", mosqueId),
+            where("attended_on", "==", date),
+          ),
+        ).catch((err) => {
+          if (isMissingIndexError(err)) {
+            dayAttendanceCompoundUnsupported = true;
+            return "MISSING_INDEX" as const;
+          }
+          if (isPermissionDeniedError(err)) return null;
+          throw err;
+        });
+      } else {
+        globalDaySnap = "MISSING_INDEX" as const;
+      }
+
+      if (globalDaySnap === "MISSING_INDEX") {
+        globalDaySnap = await getDocs(
+          query(collection(db, "global_attendance"), where("recorded_mosque_id", "==", mosqueId)),
+        ).catch((err) => {
+          if (isPermissionDeniedError(err)) return null;
+          throw err;
+        });
+      }
+    }
 
     const daySnap =
       globalDaySnap ??

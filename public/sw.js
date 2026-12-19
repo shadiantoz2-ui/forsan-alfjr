@@ -1,4 +1,4 @@
-const CACHE_NAME = "forsan-alfajr-v5";
+const CACHE_NAME = "forsan-alfajr-v6";
 const PRECACHE_URLS = [
   "/",
   "/manifest.webmanifest?pwa=3",
@@ -9,6 +9,7 @@ const PRECACHE_URLS = [
   "/favicon.png?pwa=3",
   "/assets/aistudio/5810063434425504094_120_6cb7dc45.jpg",
 ];
+const NAVIGATION_TIMEOUT_MS = 4500;
 
 function isDevOrDynamicModuleRequest(url) {
   const { pathname, search } = url;
@@ -52,10 +53,30 @@ self.addEventListener("fetch", (event) => {
 
   if (request.mode === "navigate") {
     event.respondWith(
-      fetch(request).catch(async () => {
-        const cached = await caches.match(request);
-        return cached || caches.match("/");
-      }),
+      (async () => {
+        const cached = (await caches.match(request)) || (await caches.match("/"));
+        const networkPromise = fetch(request)
+          .then((response) => {
+            if (response && response.ok && response.type === "basic") {
+              const copy = response.clone();
+              caches
+                .open(CACHE_NAME)
+                .then((cache) => cache.put(request, copy))
+                .catch(() => undefined);
+            }
+            return response;
+          })
+          .catch(() => cached);
+
+        if (!cached) {
+          return networkPromise;
+        }
+
+        const timeoutPromise = new Promise((resolve) => {
+          setTimeout(() => resolve(cached), NAVIGATION_TIMEOUT_MS);
+        });
+        return Promise.race([networkPromise, timeoutPromise]);
+      })(),
     );
     return;
   }

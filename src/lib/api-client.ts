@@ -1,10 +1,15 @@
 import { getActiveMosqueId } from "./mosque-context";
 
 let inMemoryBearerToken: string | null = null;
-const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
+let inMemoryBearerSetAt = 0;
+const BEARER_REFRESH_WINDOW_MS = 45 * 60_000;
+const GET_REQUEST_TIMEOUT_MS = 10_000;
+const MUTATION_REQUEST_TIMEOUT_MS = 15_000;
 
 export function setSessionBearerToken(token: string | null): void {
-  inMemoryBearerToken = token && token.trim() ? token.trim() : null;
+  const next = token && token.trim() ? token.trim() : null;
+  inMemoryBearerToken = next;
+  inMemoryBearerSetAt = next ? Date.now() : 0;
 }
 
 export function getSessionBearerToken(): string | null {
@@ -65,13 +70,16 @@ export async function apiJson<T>(url: string, init: RequestInit = {}): Promise<T
   headers.set("X-Requested-With", "rijal-client");
   if (!headers.has("Authorization")) {
     let bearer = inMemoryBearerToken;
-    if (typeof window !== "undefined") {
+    const isFreshInMemory =
+      Boolean(bearer) && Date.now() - inMemoryBearerSetAt < BEARER_REFRESH_WINDOW_MS;
+    if (typeof window !== "undefined" && !isFreshInMemory) {
       try {
         const { getQuickFirebaseIdToken } = await import("./firebase/auth");
         const fresh = await getQuickFirebaseIdToken();
         if (fresh) {
           bearer = fresh;
           inMemoryBearerToken = fresh;
+          inMemoryBearerSetAt = Date.now();
         }
       } catch {
         /* fallback to in-memory token */
@@ -90,26 +98,28 @@ export async function apiJson<T>(url: string, init: RequestInit = {}): Promise<T
   }
 
   const method = (init.method ?? "GET").toUpperCase();
-  const maxAttempts = method === "GET" || method === "HEAD" ? 2 : 1;
+  const isRead = method === "GET" || method === "HEAD";
+  const maxAttempts = isRead ? 2 : 1;
+  const timeoutMs = isRead ? GET_REQUEST_TIMEOUT_MS : MUTATION_REQUEST_TIMEOUT_MS;
 
   let res: Response | undefined;
   let lastNetErr: unknown;
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
-      res = await fetchWithTimeout(url, { ...init, headers }, DEFAULT_REQUEST_TIMEOUT_MS);
+      res = await fetchWithTimeout(url, { ...init, headers }, timeoutMs);
       if (
         attempt + 1 < maxAttempts &&
         (res.status === 502 || res.status === 503 || res.status === 504)
       ) {
-        await new Promise((r) => setTimeout(r, 250));
+        await new Promise((r) => setTimeout(r, 200));
         continue;
       }
       break;
     } catch (err) {
       lastNetErr = err;
       if (attempt + 1 < maxAttempts && !init.signal?.aborted) {
-        await new Promise((r) => setTimeout(r, 250));
+        await new Promise((r) => setTimeout(r, 200));
         continue;
       }
     }

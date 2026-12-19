@@ -411,7 +411,9 @@ export async function resolveScopedMosqueRest(
 export async function listMosqueStudentsRest(
   idToken: string,
   mosqueId: string,
-): Promise<Array<{ id: string; full_name: string; created_at: string }>> {
+): Promise<
+  Array<{ id: string; full_name: string; created_at: string; hidden_from_public?: boolean }>
+> {
   const docs = await listFirestoreCollectionRest(
     idToken,
     `mosques/${encodeURIComponent(mosqueId)}/students`,
@@ -421,6 +423,7 @@ export async function listMosqueStudentsRest(
       id: d.id,
       full_name: String(d["full_name"] ?? ""),
       created_at: String(d["createdAt"] ?? new Date().toISOString()),
+      ...(d["hidden_from_public"] === true ? { hidden_from_public: true } : {}),
     }))
     .sort((a, b) => a.full_name.localeCompare(b.full_name, "ar"));
 }

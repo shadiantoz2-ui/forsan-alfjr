@@ -282,10 +282,11 @@ service cloud.firestore {
 
     function isValidStudent(data, mosqueId) {
       return data.keys().hasAll(['mosqueId', 'full_name', 'normalized_name', 'createdAt', 'updatedAt', 'createdByUid'])
-        && data.keys().hasOnly(['mosqueId', 'full_name', 'normalized_name', 'createdAt', 'updatedAt', 'createdByUid'])
+        && data.keys().hasOnly(['mosqueId', 'full_name', 'normalized_name', 'hidden_from_public', 'createdAt', 'updatedAt', 'createdByUid'])
         && data.mosqueId is string && data.mosqueId == mosqueId && isValidId(data.mosqueId)
         && data.full_name is string && data.full_name.size() >= 2 && data.full_name.size() <= 120
         && data.normalized_name is string && data.normalized_name.size() >= 2 && data.normalized_name.size() <= 120
+        && (!('hidden_from_public' in data) || data.hidden_from_public is bool)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp
         && data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128;
@@ -578,10 +579,16 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().createdByUid == existing().createdByUid
           && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly(['full_name', 'normalized_name', 'updatedAt'])
           && (
-            isMosqueAdmin(mosqueId)
-            || (isMosqueTeacher(mosqueId) && isTeacherEntryOpen(mosqueId))
+            (
+              isMosqueAdmin(mosqueId)
+              && incoming().diff(existing()).affectedKeys().hasOnly(['full_name', 'normalized_name', 'hidden_from_public', 'updatedAt'])
+            )
+            || (
+              isMosqueTeacher(mosqueId)
+              && isTeacherEntryOpen(mosqueId)
+              && incoming().diff(existing()).affectedKeys().hasOnly(['full_name', 'normalized_name', 'updatedAt'])
+            )
           );
         allow delete: if isValidId(mosqueId) && isValidId(studentId) && isMosqueAdmin(mosqueId);
       }

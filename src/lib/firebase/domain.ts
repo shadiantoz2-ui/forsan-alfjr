@@ -282,7 +282,7 @@ export function resolveStaffProfileForAccount(
 }
 
 export function computePublicLeaderboard(
-  students: Pick<Student, "id" | "full_name">[],
+  students: Pick<Student, "id" | "full_name" | "hidden_from_public">[],
   attendance: Pick<AttendanceRow, "student_id">[],
 ): { full_name: string; days: number }[] {
   const counts = new Map<string, number>();
@@ -290,6 +290,7 @@ export function computePublicLeaderboard(
     counts.set(row.student_id, (counts.get(row.student_id) ?? 0) + 1);
   }
   return students
+    .filter((s) => !s.hidden_from_public)
     .map((s) => ({
       full_name: s.full_name,
       days: counts.get(s.id) ?? 0,

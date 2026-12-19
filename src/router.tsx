@@ -7,7 +7,9 @@ export const getRouter = () => {
   const queryClient = new QueryClient({
     defaultOptions: {
       queries: {
-        staleTime: 30_000,
+        staleTime: 60_000,
+        gcTime: 10 * 60_000,
+        retry: 1,
         refetchOnWindowFocus: false,
       },
     },
@@ -18,7 +20,7 @@ export const getRouter = () => {
     context: { queryClient },
     scrollRestoration: true,
     defaultPreload: "intent",
-    defaultPreloadStaleTime: 30_000,
+    defaultPreloadStaleTime: 60_000,
   });
 
   return router;

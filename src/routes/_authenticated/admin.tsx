@@ -12,14 +12,18 @@ import {
   Loader2,
   Lock,
   LockOpen,
+  MessageCircleQuestion,
   Pencil,
   ShieldCheck,
   Trash2,
   UserPlus,
 } from "lucide-react";
 import { toast } from "sonner";
+import { AllMosquesPublicVisibilityCard } from "@/components/AllMosquesPublicVisibilityCard";
 import { AppShell } from "@/components/AppShell";
 import { NoMosqueSelectedCard } from "@/components/NoMosqueSelectedCard";
+import { PrimaryAdminsPanel } from "@/components/PrimaryAdminsPanel";
+import { SelectMosquePromptCard } from "@/components/SelectMosquePromptCard";
 import { Button } from "@/components/ui/button";
 import {
   AlertDialog,
@@ -46,16 +50,19 @@ import { formatDateLong, localDateKey } from "@/lib/arabic";
 import {
   createStaffAccountApi,
   deleteStaffAccountApi,
+  publicMosquesQuery,
   setResultsPublic,
   setTeacherEntryEnabledApi,
   settingsQuery,
   staffAccountsQuery,
+  studentsQuery,
   teacherDayRecordingsQuery,
   updateStaffAccountApi,
 } from "@/lib/data";
+import type { Student } from "@/lib/types";
 import { STAFF_LIMITS, validateStaffAccountInput } from "@/lib/firebase/domain";
 import { formatFirestoreErrorMessage } from "@/lib/firebase/client";
-import { useActiveMosqueId } from "@/lib/mosque-context";
+import { isAllMosquesId, resolveSpecificMosqueId, useActiveMosqueId } from "@/lib/mosque-context";
 import type { StaffAccountView, StaffRole } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -91,7 +98,9 @@ function AdminPage() {
     mosqueName,
     mosqueLogoUrl,
   } = Route.useRouteContext();
-  const activeMosqueId = useActiveMosqueId() ?? contextMosqueId;
+  const rawActiveMosqueId = useActiveMosqueId() ?? contextMosqueId;
+  const isAllMosques = isPrimaryAdmin && isAllMosquesId(rawActiveMosqueId);
+  const activeMosqueId = resolveSpecificMosqueId(rawActiveMosqueId);
   const qc = useQueryClient();
   const settings = useQuery({
     ...settingsQuery(activeMosqueId),
@@ -100,6 +109,10 @@ function AdminPage() {
   const staffQuery = useQuery({
     ...staffAccountsQuery(activeMosqueId),
     enabled: Boolean(activeMosqueId),
+  });
+  const allMosquesQuery = useQuery({
+    ...publicMosquesQuery(),
+    enabled: isAllMosques,
   });
 
   const teachers = useMemo(
@@ -159,6 +172,8 @@ function AdminPage() {
       await Promise.all([
         qc.invalidateQueries({ queryKey: ["settings"] }),
         qc.invalidateQueries({ queryKey: ["public-results"] }),
+        qc.invalidateQueries({ queryKey: ["mosques"] }),
+        qc.invalidateQueries({ queryKey: ["platform-overview"] }),
       ]);
       toast.success(value ? "النتائج ظاهرة للعامة الآن" : "تم إغلاق عرض النتائج للعامة");
     } catch {
@@ -393,10 +408,21 @@ function AdminPage() {
     setDownloadingTeacher(true);
     try {
       const { downloadAttendanceExcel } = await import("@/lib/export-excel");
+      const cachedStudents =
+        (activeMosqueId
+          ? (qc.getQueryData<Student[]>(studentsQuery(activeMosqueId).queryKey) ??
+            (await qc.ensureQueryData(studentsQuery(activeMosqueId)).catch(() => [])))
+          : undefined) ??
+        qc.getQueryData<Student[]>(["shared-students"]) ??
+        [];
+      const hiddenById = new Set(
+        cachedStudents.filter((s) => s.hidden_from_public).map((s) => s.id),
+      );
       const students = rows.map((r) => ({
         id: r.studentId,
         full_name: r.studentName,
         created_at: r.recordedAt,
+        ...(hiddenById.has(r.studentId) ? { hidden_from_public: true } : {}),
       }));
       const attendance = rows.map((r) => ({
         id: r.id,
@@ -419,12 +445,41 @@ function AdminPage() {
       role={role}
       userName={userName}
       isPrimaryAdmin={isPrimaryAdmin}
-      mosqueId={activeMosqueId}
+      mosqueId={rawActiveMosqueId}
       mosqueName={isPrimaryAdmin ? null : mosqueName}
       mosqueLogoUrl={isPrimaryAdmin ? null : mosqueLogoUrl}
     >
-      {!activeMosqueId ? (
-        <NoMosqueSelectedCard />
+      <div className="mb-4 flex items-center justify-end">
+        <Link
+          to="/assistant"
+          aria-label="المساعد"
+          title="المساعد"
+          className="grid size-11 place-items-center rounded-full border border-primary/45 bg-primary/15 text-primary shadow-gold transition-all hover:scale-105 hover:bg-primary/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+        >
+          <MessageCircleQuestion className="size-5" />
+        </Link>
+      </div>
+      {isAllMosques ? (
+        <div className="space-y-5">
+          <AllMosquesPublicVisibilityCard mosques={allMosquesQuery.data ?? []} />
+          <PrimaryAdminsPanel
+            isBootstrapAdmin={isBootstrapAdmin}
+            currentUserUid={currentUserUid}
+            currentUserEmail={currentUserEmail}
+          />
+          <SelectMosquePromptCard description="إعدادات الصلاحيات وحسابات المعلمين مرتبطة بكل مسجد. اختر مسجداً أدناه لإدارته أو انتقل للوحة جميع المساجد." />
+        </div>
+      ) : !activeMosqueId ? (
+        <div className="space-y-5">
+          {isPrimaryAdmin && (
+            <PrimaryAdminsPanel
+              isBootstrapAdmin={isBootstrapAdmin}
+              currentUserUid={currentUserUid}
+              currentUserEmail={currentUserEmail}
+            />
+          )}
+          <NoMosqueSelectedCard />
+        </div>
       ) : (
         <>
           <section
@@ -1234,6 +1289,14 @@ function AdminPage() {
               </AlertDialogFooter>
             </AlertDialogContent>
           </AlertDialog>
+          {isPrimaryAdmin && (
+            <PrimaryAdminsPanel
+              isBootstrapAdmin={isBootstrapAdmin}
+              currentUserUid={currentUserUid}
+              currentUserEmail={currentUserEmail}
+              className="mt-6"
+            />
+          )}
         </>
       )}
     </AppShell>

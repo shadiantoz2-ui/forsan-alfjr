@@ -140,10 +140,6 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
       },
       { rel: "preconnect", href: "https://fonts.googleapis.com" },
       { rel: "preconnect", href: "https://fonts.gstatic.com", crossOrigin: "anonymous" },
-      {
-        rel: "stylesheet",
-        href: "https://fonts.googleapis.com/css2?family=Alexandria:wght@500;600;700&family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&family=Reem+Kufi:wght@500;600;700&display=swap",
-      },
     ],
   }),
   shellComponent: RootShell,
@@ -170,7 +166,25 @@ function RootComponent() {
   const { queryClient } = Route.useRouteContext();
 
   useEffect(() => {
-    void import("@/lib/firebase/client").catch(() => {});
+    const fontsHref =
+      "https://fonts.googleapis.com/css2?family=Alexandria:wght@500;600;700&family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&family=Reem+Kufi:wght@500;600;700&display=swap";
+    if (!document.querySelector(`link[href="${fontsHref}"]`)) {
+      const link = document.createElement("link");
+      link.rel = "stylesheet";
+      link.href = fontsHref;
+      document.head.appendChild(link);
+    }
+    const loadFirebaseClient = () => {
+      window.setTimeout(() => {
+        void import("@/lib/firebase/client").catch(() => {});
+      }, 4_000);
+    };
+    if (document.readyState === "complete") {
+      loadFirebaseClient();
+    } else {
+      window.addEventListener("load", loadFirebaseClient, { once: true });
+      return () => window.removeEventListener("load", loadFirebaseClient);
+    }
   }, []);
 
   useEffect(() => {

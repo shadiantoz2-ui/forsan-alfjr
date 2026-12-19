@@ -17,20 +17,30 @@ import { AppShell } from "@/components/AppShell";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import {
-  fetchAuthState,
-  getPublicMosqueMeta,
-  loginWithPassword,
-  setupPrimaryAdminAccount,
-} from "@/lib/data";
 import { validateStaffAccountInput } from "@/lib/firebase/domain";
 import { getActiveMosqueId, setActiveMosqueId } from "@/lib/mosque-context";
+import { BOOTSTRAP_INIT_CACHE_KEY, safeLocalStorageGet } from "@/lib/network-utils";
+import { getPublicMosqueViaRest, readBootstrapDocViaRest } from "@/lib/public-rest";
 import type { StaffSessionUser } from "@/lib/types";
 
 export const Route = createFileRoute("/auth")({
   validateSearch: (search: Record<string, unknown>): { mosqueId?: string } => {
     const raw = typeof search["mosqueId"] === "string" ? search["mosqueId"].trim() : "";
     return raw ? { mosqueId: raw } : {};
+  },
+  loaderDeps: ({ search }) => ({ mosqueId: search.mosqueId }),
+  loader: async ({ deps }) => {
+    const cachedInit = safeLocalStorageGet(BOOTSTRAP_INIT_CACHE_KEY) === "1";
+    const bootstrapPromise = cachedInit
+      ? Promise.resolve(false)
+      : readBootstrapDocViaRest(5_000)
+          .then((doc) => (doc ? !doc.initialized : true))
+          .catch(() => null);
+    const mosquePromise = deps.mosqueId
+      ? getPublicMosqueViaRest(deps.mosqueId, 5_000).catch(() => null)
+      : Promise.resolve(null);
+    const [needsSetup, targetMosque] = await Promise.all([bootstrapPromise, mosquePromise]);
+    return { needsSetup, targetMosque };
   },
   head: () => ({
     meta: [
@@ -69,18 +79,22 @@ function toSessionContext(user: StaffSessionUser) {
 
 function AuthPage() {
   const { mosqueId } = Route.useSearch();
+  const loaderData = Route.useLoaderData();
   const navigate = useNavigate();
   const qc = useQueryClient();
 
   const targetMosqueQuery = useQuery({
     queryKey: ["public-mosque-meta", mosqueId ?? ""],
     enabled: Boolean(mosqueId),
-    queryFn: () => getPublicMosqueMeta(mosqueId ?? ""),
+    queryFn: () => getPublicMosqueViaRest(mosqueId ?? ""),
+    ...(loaderData.targetMosque ? { initialData: loaderData.targetMosque } : {}),
     retry: false,
   });
 
-  const [checking, setChecking] = useState(true);
-  const [needsSetup, setNeedsSetup] = useState<boolean | null>(null);
+  const initialNeedsSetup =
+    loaderData.needsSetup ?? (safeLocalStorageGet(BOOTSTRAP_INIT_CACHE_KEY) === "1" ? false : null);
+  const [checking, setChecking] = useState(initialNeedsSetup === null);
+  const [needsSetup, setNeedsSetup] = useState<boolean | null>(initialNeedsSetup);
   const [initError, setInitError] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -127,10 +141,12 @@ function AuthPage() {
       return;
     }
 
-    setChecking(true);
+    if (needsSetup === null) {
+      setChecking(true);
+    }
     setInitError("");
-    setError("");
     try {
+      const { fetchAuthState } = await import("@/lib/data");
       const state = await fetchAuthState();
       if (state.user) {
         qc.setQueryData(["staff-session"], toSessionContext(state.user));
@@ -151,15 +167,21 @@ function AuthPage() {
       }
       setNeedsSetup(state.needsSetup);
     } catch {
-      setInitError("تعذّر التحقق من حالة النظام حالياً، حاول مجدداً");
+      if (needsSetup === null) {
+        setInitError("تعذّر التحقق من حالة النظام حالياً، حاول مجدداً");
+      }
     } finally {
       setChecking(false);
     }
-  }, [mosqueId, navigate, qc]);
+  }, [mosqueId, navigate, needsSetup, qc]);
 
   useEffect(() => {
-    void loadAuthState();
-  }, [loadAuthState]);
+    const delay = initialNeedsSetup === null ? 0 : 400;
+    const timer = window.setTimeout(() => {
+      void loadAuthState();
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [initialNeedsSetup, loadAuthState]);
 
   const handleBootstrapSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -183,6 +205,7 @@ function AuthPage() {
 
     setBusy(true);
     try {
+      const { setupPrimaryAdminAccount } = await import("@/lib/data");
       const user = await setupPrimaryAdminAccount({
         name: fullName,
         username,
@@ -211,6 +234,7 @@ function AuthPage() {
 
     setBusy(true);
     try {
+      const { loginWithPassword } = await import("@/lib/data");
       const user = await loginWithPassword({
         username: cleanLogin,
         password,
@@ -218,7 +242,7 @@ function AuthPage() {
       });
       qc.removeQueries({ queryKey: ["staff-session"] });
       qc.setQueryData(["staff-session"], toSessionContext(user));
-      toast.success(`أهلاً وسهلاً بالأستاذ ${user.name}`);
+      toast.success("تم تسجيل الدخول بنجاح");
       navigateAfterAuth(user);
     } catch (err) {
       setError(

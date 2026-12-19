@@ -1,8 +1,19 @@
 import { useSyncExternalStore } from "react";
 
 const STORAGE_KEY = "rijal_active_mosque_id";
+export const ALL_MOSQUES_ID = "__all__";
 let memoryMosqueId: string | null = null;
 const listeners = new Set<() => void>();
+
+export function isAllMosquesId(id: string | null | undefined): boolean {
+  return id === ALL_MOSQUES_ID;
+}
+
+export function resolveSpecificMosqueId(id: string | null | undefined): string | null {
+  if (!id || id === ALL_MOSQUES_ID) return null;
+  const clean = id.trim();
+  return clean ? clean : null;
+}
 
 function readInitialMosqueId(): string | null {
   if (memoryMosqueId) return memoryMosqueId;

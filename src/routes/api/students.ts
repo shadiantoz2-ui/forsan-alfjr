@@ -2,6 +2,7 @@ import { createFileRoute } from "@tanstack/react-router";
 import { canRoleEnterData, TEACHER_ENTRY_BLOCKED_MESSAGE } from "@/lib/firebase/domain";
 import { deleteStudentRest, extractBearerToken } from "@/lib/firebase/rest.server";
 import {
+  mosqueExists,
   resolveScopedMosqueId,
   resolveSession,
   verifySameOriginMutation,
@@ -10,9 +11,12 @@ import {
   addStudent,
   addStudentsBulk,
   deleteStudent,
+  getHiddenPublicStudentIds,
   getTeacherEntryEnabled,
   listStudents,
+  mergeStudentsInDb,
   renameStudent,
+  setStudentHiddenFromPublic,
 } from "@/lib/server/data.server";
 
 function jsonError(status: number, message: string) {
@@ -26,11 +30,20 @@ export const Route = createFileRoute("/api/students")({
         try {
           const session = await resolveSession(request);
           if (!session) return jsonError(401, "انتهت الجلسة، سجّل الدخول أولاً");
-          const scoped = await resolveScopedMosqueId(request, session);
+          const scoped = await resolveScopedMosqueId(request, session, undefined, {
+            allowFirestoreFallback: true,
+          });
           if (!scoped.ok) return jsonError(scoped.status, scoped.error);
 
-          const students = await listStudents(scoped.mosqueId);
-          return Response.json({ students }, { headers: { "cache-control": "no-store" } });
+          const hasLocalMosque = await mosqueExists(scoped.mosqueId);
+          const [students, hiddenIds] = await Promise.all([
+            hasLocalMosque ? listStudents(scoped.mosqueId) : Promise.resolve([]),
+            getHiddenPublicStudentIds(scoped.mosqueId),
+          ]);
+          return Response.json(
+            { students, hiddenStudentIds: Array.from(hiddenIds) },
+            { headers: { "cache-control": "no-store" } },
+          );
         } catch (error) {
           console.error("GET /api/students error:", error);
           return jsonError(500, error instanceof Error ? error.message : "تعذّر تحميل قائمة الطلاب");
@@ -53,14 +66,98 @@ export const Route = createFileRoute("/api/students")({
           }
 
           const bodyMosqueId = typeof body["mosqueId"] === "string" ? body["mosqueId"] : null;
-          const scoped = await resolveScopedMosqueId(request, session, bodyMosqueId);
-          if (!scoped.ok) return jsonError(scoped.status, scoped.error);
+          const mosqueName =
+            typeof body["mosqueName"] === "string" ? body["mosqueName"].trim() : "";
+          const mosqueSlug =
+            typeof body["mosqueSlug"] === "string" ? body["mosqueSlug"].trim() : "";
+          const mode = typeof body["mode"] === "string" ? body["mode"] : "";
+          const skipFirestoreSync = request.headers.get("x-skip-firestore-sync") === "1";
 
-          if (!canRoleEnterData(session.role, await getTeacherEntryEnabled(scoped.mosqueId))) {
+          const scoped = await resolveScopedMosqueId(request, session, bodyMosqueId, {
+            mosqueName,
+            mosqueSlug,
+            allowFirestoreFallback: true,
+          });
+          if (!scoped.ok) {
+            if (
+              mode === "merge" &&
+              skipFirestoreSync &&
+              session.isPrimaryAdmin &&
+              scoped.status === 404
+            ) {
+              return Response.json({
+                ok: true,
+                mergedCount: 0,
+                migratedAttendanceCount: 0,
+                targetStudent: null,
+              });
+            }
+            return jsonError(scoped.status, scoped.error);
+          }
+
+          if (
+            session.role !== "admin" &&
+            !canRoleEnterData(session.role, await getTeacherEntryEnabled(scoped.mosqueId))
+          ) {
             return jsonError(403, TEACHER_ENTRY_BLOCKED_MESSAGE);
           }
 
-          if (body["mode"] === "bulk") {
+          if (mode === "merge") {
+            if (!session.isPrimaryAdmin) {
+              return jsonError(403, "دمج أسماء الطلاب متاح للمدير الأساسي فقط");
+            }
+            const targetStudentId =
+              typeof body["targetStudentId"] === "string" ? body["targetStudentId"].trim() : "";
+            const targetName = typeof body["targetName"] === "string" ? body["targetName"] : "";
+            const rawSources = Array.isArray(body["sourceStudents"]) ? body["sourceStudents"] : [];
+            const sourceStudents = rawSources
+              .filter(
+                (item): item is { id: string; mosqueId?: string } =>
+                  Boolean(item) &&
+                  typeof item === "object" &&
+                  typeof (item as { id?: unknown }).id === "string",
+              )
+              .map((item) => ({
+                id: item.id,
+                ...(typeof item.mosqueId === "string" ? { mosqueId: item.mosqueId } : {}),
+              }));
+            const rawMigrated = Array.isArray(body["migratedAttendance"])
+              ? body["migratedAttendance"]
+              : [];
+            const migratedAttendance = rawMigrated.filter(
+              (
+                item,
+              ): item is {
+                attendedOn: string;
+                recordedMosqueId?: string;
+                recordedById?: string;
+                recordedByName?: string;
+                recordedByUsername?: string;
+                createdAt?: string;
+              } =>
+                Boolean(item) &&
+                typeof item === "object" &&
+                typeof (item as { attendedOn?: unknown }).attendedOn === "string",
+            );
+
+            const mergeRes = await mergeStudentsInDb({
+              targetMosqueId: scoped.mosqueId,
+              ...(mosqueName ? { targetMosqueName: mosqueName } : {}),
+              ...(mosqueSlug ? { targetMosqueSlug: mosqueSlug } : {}),
+              targetStudentId,
+              targetName,
+              sourceStudents,
+              migratedAttendance,
+              actor: session,
+              allowMissingLocal: skipFirestoreSync,
+            });
+            if (!mergeRes.ok) {
+              return jsonError(mergeRes.status, mergeRes.error);
+            }
+            return Response.json(mergeRes);
+          }
+
+          if (mode === "bulk") {
             const rawNames = Array.isArray(body["names"])
               ? body["names"].filter((n): n is string => typeof n === "string").slice(0, 1000)
               : [];
@@ -93,24 +190,45 @@ export const Route = createFileRoute("/api/students")({
           }
 
           const bodyMosqueId = typeof body["mosqueId"] === "string" ? body["mosqueId"] : null;
+          const mosqueName =
+            typeof body["mosqueName"] === "string" ? body["mosqueName"].trim() : "";
+          const mosqueSlug =
+            typeof body["mosqueSlug"] === "string" ? body["mosqueSlug"].trim() : "";
           const scoped = await resolveScopedMosqueId(request, session, bodyMosqueId, {
+            mosqueName,
+            mosqueSlug,
             allowFirestoreFallback: true,
           });
           if (!scoped.ok) return jsonError(scoped.status, scoped.error);
 
-          if (!canRoleEnterData(session.role, await getTeacherEntryEnabled(scoped.mosqueId))) {
+          if (
+            session.role !== "admin" &&
+            !canRoleEnterData(session.role, await getTeacherEntryEnabled(scoped.mosqueId))
+          ) {
             return jsonError(403, TEACHER_ENTRY_BLOCKED_MESSAGE);
           }
 
           const id = typeof body["id"] === "string" ? body["id"].trim() : "";
-          const fullName = typeof body["fullName"] === "string" ? body["fullName"] : "";
           if (!id) return jsonError(400, "معرّف الطالب مطلوب");
 
+          if (typeof body["hiddenFromPublic"] === "boolean") {
+            if (session.role !== "admin") {
+              return jsonError(403, "إخفاء وإظهار الطلاب للعامة متاح للمدير فقط");
+            }
+            const hiddenFromPublic = body["hiddenFromPublic"];
+            await setStudentHiddenFromPublic(scoped.mosqueId, id, hiddenFromPublic);
+            return Response.json({ ok: true, id, hidden_from_public: hiddenFromPublic });
+          }
+
+          const fullName = typeof body["fullName"] === "string" ? body["fullName"] : "";
           const result = await renameStudent(scoped.mosqueId, id, fullName);
           return Response.json(result);
         } catch (error) {
           console.error("PATCH /api/students error:", error);
-          return jsonError(500, error instanceof Error ? error.message : "تعذّر تعديل اسم الطالب");
+          return jsonError(
+            500,
+            error instanceof Error ? error.message : "تعذّر تعديل بيانات الطالب",
+          );
         }
       },
 

@@ -1,13 +1,20 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
-import { ArrowLeft, Building2, Lock, Search, Trophy, X } from "lucide-react";
-import { useMemo, useState } from "react";
+import { ArrowLeft, Building2, Lock, RefreshCw, Search, Trophy, X } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
 import { AlGhufranLogo } from "@/components/AlGhufranLogo";
 import { AppShell } from "@/components/AppShell";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { normalizeName } from "@/lib/arabic";
-import { fetchSignedInSessionUser, publicMosquesQuery } from "@/lib/data";
+import {
+  PUBLIC_MOSQUES_CACHE_KEY,
+  PUBLIC_MOSQUES_SW_TTL_MS,
+  readCachedJson,
+} from "@/lib/network-utils";
+import { fetchSignedInSessionUserLazy, publicMosquesPublicQuery } from "@/lib/public-queries";
+import { listPublicMosquesViaRest } from "@/lib/public-rest";
+import type { PublicMosqueSummary } from "@/lib/types";
 
 export const Route = createFileRoute("/")({
   head: () => ({
@@ -23,15 +30,48 @@ export const Route = createFileRoute("/")({
       { name: "twitter:card", content: "summary_large_image" },
     ],
   }),
+  loader: async ({ context }) => {
+    const existing = context.queryClient.getQueryData<PublicMosqueSummary[]>(["mosques"]);
+    if (existing) return existing;
+    try {
+      const list = await listPublicMosquesViaRest(5_000);
+      context.queryClient.setQueryData(["mosques"], list);
+      return list;
+    } catch {
+      return null;
+    }
+  },
   component: MosqueDirectoryPage,
 });
 
 function MosqueDirectoryPage() {
+  const loaderMosques = Route.useLoaderData();
   const [search, setSearch] = useState("");
-  const mosquesQuery = useQuery(publicMosquesQuery());
+  const [authCheckReady, setAuthCheckReady] = useState(false);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setAuthCheckReady(true), 600);
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  const cachedMosques = useMemo(
+    () => readCachedJson<PublicMosqueSummary[]>(PUBLIC_MOSQUES_CACHE_KEY, PUBLIC_MOSQUES_SW_TTL_MS),
+    [],
+  );
+  const initialMosques = loaderMosques ?? cachedMosques ?? undefined;
+  const mosquesQuery = useQuery({
+    ...publicMosquesPublicQuery(),
+    ...(initialMosques !== undefined
+      ? {
+          initialData: initialMosques,
+          initialDataUpdatedAt: loaderMosques ? Date.now() : 0,
+        }
+      : {}),
+  });
   const authQuery = useQuery({
     queryKey: ["public-auth-check"],
-    queryFn: fetchSignedInSessionUser,
+    queryFn: fetchSignedInSessionUserLazy,
+    enabled: authCheckReady,
     retry: false,
     staleTime: 60_000,
   });
@@ -64,13 +104,35 @@ function MosqueDirectoryPage() {
               اختر المسجد لعرض لوحة نتائج الحضور الخاصة به
             </p>
           </div>
-          {sessionUser && (
-            <Button asChild variant="gold" className="rounded-xl">
-              <Link to={sessionUser.isPrimaryAdmin ? "/overview" : "/checkin"}>
-                {sessionUser.isPrimaryAdmin ? "لوحة المدير الأساسي" : "دخول لوحة المسجد"}
-              </Link>
-            </Button>
-          )}
+          <div className="flex flex-wrap items-center gap-2">
+            {mosques.length > 0 && (
+              <Button
+                asChild
+                variant={mosques.some((m) => m.resultsPublic) ? "gold" : "glass"}
+                className="rounded-xl"
+              >
+                <Link
+                  to="/mosque/all"
+                  aria-label="عرض نتائج جميع المساجد للعامة"
+                  title="عرض نتائج جميع المساجد والبحث فيها"
+                >
+                  {mosques.some((m) => m.resultsPublic) ? (
+                    <Trophy className="size-4" />
+                  ) : (
+                    <Lock className="size-4 text-muted-foreground" />
+                  )}
+                  <span>نتائج جميع المساجد</span>
+                </Link>
+              </Button>
+            )}
+            {sessionUser && (
+              <Button asChild variant="glass" className="rounded-xl">
+                <Link to={sessionUser.isPrimaryAdmin ? "/overview" : "/checkin"}>
+                  {sessionUser.isPrimaryAdmin ? "لوحة المدير الأساسي" : "دخول لوحة المسجد"}
+                </Link>
+              </Button>
+            )}
+          </div>
         </div>
 
         <div className="relative mt-4">
@@ -105,8 +167,17 @@ function MosqueDirectoryPage() {
             ))}
           </div>
         ) : mosquesQuery.isError ? (
-          <div className="mt-6 rounded-2xl border border-destructive/40 bg-destructive/10 p-6 text-center text-sm text-destructive">
-            تعذّر تحميل قائمة المساجد حالياً، حاول تحديث الصفحة.
+          <div className="mt-6 space-y-3 rounded-2xl border border-destructive/40 bg-destructive/10 p-6 text-center text-sm text-destructive">
+            <p>تعذّر تحميل قائمة المساجد حالياً بسبب بطء الاتصال، حاول مجدداً.</p>
+            <Button
+              type="button"
+              variant="gold"
+              size="sm"
+              onClick={() => void mosquesQuery.refetch()}
+              className="rounded-xl"
+            >
+              <RefreshCw className="size-4" /> إعادة المحاولة
+            </Button>
           </div>
         ) : mosques.length === 0 ? (
           <div className="mt-6 rounded-[1.75rem] border border-primary/25 bg-background/30 px-6 py-10 text-center">

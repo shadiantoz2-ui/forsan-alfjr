@@ -19,7 +19,7 @@ try {
     app,
     typeof window !== "undefined"
       ? {
-          experimentalForceLongPolling: true,
+          experimentalAutoDetectLongPolling: true,
           localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }),
         }
       : {},
@@ -52,7 +52,16 @@ async function testConnection() {
 }
 
 if (typeof window !== "undefined" && import.meta.env.MODE !== "test") {
-  void testConnection();
+  window.setTimeout(() => {
+    const idleWin = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+    };
+    if (typeof idleWin.requestIdleCallback === "function") {
+      idleWin.requestIdleCallback(() => void testConnection(), { timeout: 2_000 });
+    } else {
+      void testConnection();
+    }
+  }, 3_500);
 }
 
 export enum OperationType {

@@ -3,9 +3,15 @@ import { useQuery } from "@tanstack/react-query";
 import { type ComponentType, useEffect, useState } from "react";
 import { AppShell } from "@/components/AppShell";
 import { NoMosqueSelectedCard } from "@/components/NoMosqueSelectedCard";
+import { SelectMosquePromptCard } from "@/components/SelectMosquePromptCard";
 import { assistantChatQuery, type AssistantChatPayload } from "@/lib/assistant-chat";
 import { publicMosquesQuery } from "@/lib/data";
-import { getActiveMosqueId, useActiveMosqueId } from "@/lib/mosque-context";
+import {
+  getActiveMosqueId,
+  isAllMosquesId,
+  resolveSpecificMosqueId,
+  useActiveMosqueId,
+} from "@/lib/mosque-context";
 
 type ChatWindowComponent = ComponentType<{
   initialData: AssistantChatPayload;
@@ -35,7 +41,7 @@ export const Route = createFileRoute("/_authenticated/assistant")({
     if (context.role !== "admin") throw redirect({ to: "/checkin" });
   },
   loader: ({ context }) => {
-    const mId = getActiveMosqueId() ?? context.mosqueId;
+    const mId = resolveSpecificMosqueId(getActiveMosqueId() ?? context.mosqueId);
     if (!mId) return null;
     return context.queryClient.ensureQueryData(assistantChatQuery(null, mId));
   },
@@ -51,7 +57,9 @@ function AssistantPage() {
     mosqueName,
     mosqueLogoUrl,
   } = Route.useRouteContext();
-  const activeMosqueId = useActiveMosqueId() ?? contextMosqueId;
+  const rawActiveMosqueId = useActiveMosqueId() ?? contextMosqueId;
+  const isAllMosques = isPrimaryAdmin && isAllMosquesId(rawActiveMosqueId);
+  const activeMosqueId = resolveSpecificMosqueId(rawActiveMosqueId);
   const chatQuery = useQuery({
     ...assistantChatQuery(null, activeMosqueId),
     enabled: Boolean(activeMosqueId),
@@ -83,11 +91,13 @@ function AssistantPage() {
       role={role}
       userName={userName}
       isPrimaryAdmin={isPrimaryAdmin}
-      mosqueId={activeMosqueId}
+      mosqueId={rawActiveMosqueId}
       mosqueName={isPrimaryAdmin ? null : mosqueName}
       mosqueLogoUrl={isPrimaryAdmin ? null : mosqueLogoUrl}
     >
-      {!activeMosqueId ? (
+      {isAllMosques ? (
+        <SelectMosquePromptCard description="يعرض المساعد الذكي بيانات مسجد محدد. اختر أحد المساجد أدناه للمتابعة." />
+      ) : !activeMosqueId ? (
         <NoMosqueSelectedCard />
       ) : ChatWindow && chatQuery.data ? (
         <ChatWindow

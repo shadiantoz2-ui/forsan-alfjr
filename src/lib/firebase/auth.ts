@@ -11,6 +11,12 @@ import {
 import { doc, getDoc, serverTimestamp, writeBatch } from "firebase/firestore";
 import firebaseConfig from "../../../firebase-applet-config.json";
 import { emailToLogin, loginToEmail } from "@/lib/login";
+import {
+  BOOTSTRAP_INIT_CACHE_KEY,
+  safeLocalStorageGet,
+  safeLocalStorageSet,
+} from "@/lib/network-utils";
+import { readBootstrapDocViaRest } from "@/lib/public-rest";
 import type { StaffSessionUser } from "@/lib/types";
 import { auth, db, handleFirestoreError, OperationType } from "./client";
 import {
@@ -54,8 +60,11 @@ export async function waitForFirebaseUser(): Promise<User | null> {
   if (typeof window === "undefined") return null;
   if (auth.currentUser) return auth.currentUser;
   if (typeof auth.authStateReady === "function") {
-    await auth.authStateReady();
-    if (auth.currentUser) return auth.currentUser;
+    await Promise.race([
+      auth.authStateReady().catch(() => {}),
+      new Promise<void>((resolve) => window.setTimeout(resolve, 1_500)),
+    ]);
+    return auth.currentUser;
   }
   return new Promise((resolve) => {
     const timer = window.setTimeout(() => {
@@ -81,33 +90,40 @@ export async function getQuickFirebaseIdToken(): Promise<string | undefined> {
   return auth.currentUser.getIdToken();
 }
 
-async function readBootstrapDocViaRest(): Promise<{
-  initialized: boolean;
-  adminUid: string | null;
-} | null> {
-  const dbId = encodeURIComponent(firebaseConfig.firestoreDatabaseId || "(default)");
-  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseConfig.projectId)}/databases/${dbId}/documents/app_settings/bootstrap`;
-  const res = await fetch(url);
-  if (res.status === 404) return null;
-  if (!res.ok) throw new Error(`Bootstrap check failed: ${res.status}`);
-  const payload = (await res.json()) as {
-    fields?: {
-      initialized?: { booleanValue?: boolean };
-      adminUid?: { stringValue?: string };
-    };
-  };
-  return {
-    initialized: Boolean(payload.fields?.initialized?.booleanValue),
-    adminUid: payload.fields?.adminUid?.stringValue ?? null,
-  };
-}
+export type CachedCallerProfile = {
+  uid: string;
+  email: string;
+  name: string;
+  username: string;
+  role: "admin" | "teacher";
+  isPrimaryAdmin: boolean;
+  mosqueId: string | null;
+};
 
+const CALLER_PROFILE_TTL_MS = 120_000;
+let cachedCallerProfile: { fetchedAt: number; profile: CachedCallerProfile } | null = null;
 let cachedBootstrapInitialized = false;
-const MOSQUE_META_CACHE_TTL_MS = 60_000;
+let cachedBootstrapAdminUid: string | null | undefined = undefined;
+const MOSQUE_META_CACHE_TTL_MS = 300_000;
 const mosqueMetaCache = new Map<
   string,
   { fetchedAt: number; mosqueName: string | null; mosqueLogoUrl: string | null }
 >();
+
+export function primeCallerProfileCache(profile: CachedCallerProfile): void {
+  cachedCallerProfile = { fetchedAt: Date.now(), profile };
+}
+
+export function getCachedCallerProfile(uid: string): CachedCallerProfile | null {
+  if (
+    cachedCallerProfile &&
+    cachedCallerProfile.profile.uid === uid &&
+    Date.now() - cachedCallerProfile.fetchedAt < CALLER_PROFILE_TTL_MS
+  ) {
+    return cachedCallerProfile.profile;
+  }
+  return null;
+}
 
 export function primeMosqueMetaCache(
   mosqueId: string,
@@ -117,24 +133,56 @@ export function primeMosqueMetaCache(
   mosqueMetaCache.set(mosqueId, { fetchedAt: Date.now(), ...meta });
 }
 
+export function getCachedMosqueName(mosqueId: string): string | null {
+  const cached = mosqueMetaCache.get(mosqueId);
+  if (cached && Date.now() - cached.fetchedAt < MOSQUE_META_CACHE_TTL_MS) {
+    return cached.mosqueName;
+  }
+  return null;
+}
+
 export function clearAuthSessionMetaCache(): void {
+  cachedCallerProfile = null;
   mosqueMetaCache.clear();
 }
 
 export async function isBootstrapInitialized(): Promise<boolean> {
   if (cachedBootstrapInitialized) return true;
+  if (safeLocalStorageGet(BOOTSTRAP_INIT_CACHE_KEY) === "1") {
+    cachedBootstrapInitialized = true;
+    return true;
+  }
+  if (!auth.currentUser) {
+    try {
+      const rest = await readBootstrapDocViaRest();
+      const initialized = Boolean(rest?.initialized);
+      if (initialized) {
+        cachedBootstrapInitialized = true;
+        safeLocalStorageSet(BOOTSTRAP_INIT_CACHE_KEY, "1");
+      }
+      return initialized;
+    } catch {
+      /* fall through to Firestore SDK */
+    }
+  }
   try {
     const snap = await getDoc(doc(db, "app_settings", "bootstrap"));
     if (!snap.exists()) return false;
     const initialized = Boolean(snap.data()["initialized"]);
-    if (initialized) cachedBootstrapInitialized = true;
+    if (initialized) {
+      cachedBootstrapInitialized = true;
+      safeLocalStorageSet(BOOTSTRAP_INIT_CACHE_KEY, "1");
+    }
     return initialized;
   } catch (err) {
     const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
     if (msg.includes("offline") || msg.includes("unavailable")) {
       const rest = await readBootstrapDocViaRest();
       const initialized = Boolean(rest?.initialized);
-      if (initialized) cachedBootstrapInitialized = true;
+      if (initialized) {
+        cachedBootstrapInitialized = true;
+        safeLocalStorageSet(BOOTSTRAP_INIT_CACHE_KEY, "1");
+      }
       return initialized;
     }
     throw err;
@@ -142,11 +190,14 @@ export async function isBootstrapInitialized(): Promise<boolean> {
 }
 
 export async function fetchBootstrapAdminUid(): Promise<string | null> {
+  if (cachedBootstrapAdminUid !== undefined) return cachedBootstrapAdminUid;
   try {
     const snap = await getDoc(doc(db, "app_settings", "bootstrap"));
     if (!snap.exists()) return null;
     const uid = snap.data()["adminUid"];
-    return typeof uid === "string" && uid ? uid : null;
+    const resolved = typeof uid === "string" && uid ? uid : null;
+    if (resolved) cachedBootstrapAdminUid = resolved;
+    return resolved;
   } catch {
     return null;
   }
@@ -274,6 +325,7 @@ export async function registerInitialAdmin(input: {
     });
     await batch.commit();
     cachedBootstrapInitialized = true;
+    safeLocalStorageSet(BOOTSTRAP_INIT_CACHE_KEY, "1");
   } catch (err) {
     await cred.user.delete().catch(() => {});
     await firebaseSignOut(auth).catch(() => {});
@@ -425,6 +477,16 @@ export async function resolveAndSyncStaffSession(
     parsed.isPrimaryAdmin && bootstrapAdminUid && bootstrapAdminUid === user.uid,
   );
 
+  primeCallerProfileCache({
+    uid: user.uid,
+    email: email.slice(0, 200),
+    name: parsed.name,
+    username: parsed.username,
+    role: parsed.role,
+    isPrimaryAdmin: parsed.isPrimaryAdmin,
+    mosqueId: parsed.isPrimaryAdmin ? null : parsed.mosqueId,
+  });
+
   return {
     status: "authorized",
     user: {
@@ -462,6 +524,7 @@ export async function fetchFirebaseAuthState(): Promise<{
   const resolved = await resolveAndSyncStaffSession(currentUser);
   if (resolved.status === "authorized") {
     cachedBootstrapInitialized = true;
+    safeLocalStorageSet(BOOTSTRAP_INIT_CACHE_KEY, "1");
     return { needsSetup: false, user: resolved.user };
   }
   const initialized = await isBootstrapInitialized();

@@ -1,6 +1,7 @@
 import { createParser } from "eventsource-parser";
 import { getSessionBearerToken } from "@/lib/api-client";
 import { collapseRepeatedPhrases, restoreArabicHamzaAndMadda } from "@/lib/arabic";
+import { fetchWithTimeout } from "@/lib/network-utils";
 
 let configuredCache: boolean | null = null;
 let configuredInFlight: Promise<boolean> | null = null;
@@ -44,7 +45,7 @@ export function isServerTranscriptionCoolingDown(): boolean {
 export async function isServerTranscriptionConfigured(): Promise<boolean> {
   if (configuredCache !== null) return configuredCache;
   if (!configuredInFlight) {
-    configuredInFlight = fetch("/api/transcribe", { credentials: "include" })
+    configuredInFlight = fetchWithTimeout("/api/transcribe", { credentials: "include" }, 5_000)
       .then(async (res) => {
         if (!res.ok) return false;
         const data = (await res.json()) as {

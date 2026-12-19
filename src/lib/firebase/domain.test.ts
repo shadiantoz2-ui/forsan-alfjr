@@ -96,14 +96,23 @@ describe("Firebase Staff & Attendance Domain", () => {
     ).toBe(true);
   });
 
-  it("computes public leaderboard sorted descending by days then Arabic name", () => {
+  it("computes public leaderboard sorted descending by days then Arabic name and excludes hidden teachers", () => {
     const rows = computePublicLeaderboard(
       [
         { id: "s1", full_name: "بدر العتيبي" },
         { id: "s2", full_name: "أحمد القحطاني" },
         { id: "s3", full_name: "خالد الدوسري" },
+        { id: "t1", full_name: "الأستاذ محمد", hidden_from_public: true },
       ],
-      [{ student_id: "s1" }, { student_id: "s2" }, { student_id: "s2" }, { student_id: "s3" }],
+      [
+        { student_id: "s1" },
+        { student_id: "s2" },
+        { student_id: "s2" },
+        { student_id: "s3" },
+        { student_id: "t1" },
+        { student_id: "t1" },
+        { student_id: "t1" },
+      ],
     );
     expect(rows).toEqual([
       { full_name: "أحمد القحطاني", days: 2 },

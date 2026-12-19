@@ -9,7 +9,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useEffect } from "react";
 import { ApiError, setSessionBearerToken } from "@/lib/api-client";
 import { fetchAuthState, publicMosquesQuery } from "@/lib/data";
-import { getActiveMosqueId, setActiveMosqueId } from "@/lib/mosque-context";
+import { getActiveMosqueId, isAllMosquesId, setActiveMosqueId } from "@/lib/mosque-context";
 import type { StaffRole } from "@/lib/types";
 
 export type { StaffRole };
@@ -19,7 +19,7 @@ export const Route = createFileRoute("/_authenticated")({
   beforeLoad: async ({ context }) => {
     const session = await context.queryClient.ensureQueryData({
       queryKey: ["staff-session"],
-      staleTime: 60_000,
+      staleTime: 5 * 60_000,
       queryFn: async () => {
         const state = await fetchAuthState();
         if (!state.user) {
@@ -45,7 +45,7 @@ export const Route = createFileRoute("/_authenticated")({
       setActiveMosqueId(session.mosqueId);
     } else if (session.isPrimaryAdmin) {
       const currentActive = getActiveMosqueId();
-      if (currentActive) {
+      if (currentActive && !isAllMosquesId(currentActive)) {
         void context.queryClient
           .ensureQueryData(publicMosquesQuery())
           .then((mosques) => {
@@ -54,7 +54,7 @@ export const Route = createFileRoute("/_authenticated")({
             }
           })
           .catch(() => {});
-      } else {
+      } else if (!currentActive) {
         const mosques = await context.queryClient
           .ensureQueryData(publicMosquesQuery())
           .catch(() => []);
@@ -152,7 +152,7 @@ function StaffLayout() {
     let lastFocusRefreshAt = 0;
     const onFocus = () => {
       const now = Date.now();
-      if (now - lastFocusRefreshAt < 45_000) return;
+      if (now - lastFocusRefreshAt < 90_000) return;
       lastFocusRefreshAt = now;
       void qc.invalidateQueries({ queryKey: ["attendance"], refetchType: "active" });
       void qc.invalidateQueries({ queryKey: ["my-day-recordings"], refetchType: "active" });

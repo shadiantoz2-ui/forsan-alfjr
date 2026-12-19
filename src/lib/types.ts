@@ -53,6 +53,7 @@ export type Student = {
   created_at: string;
   homeMosqueId?: string;
   homeMosqueName?: string;
+  hidden_from_public?: boolean;
 };
 export type AttendanceRow = {
   id: string;

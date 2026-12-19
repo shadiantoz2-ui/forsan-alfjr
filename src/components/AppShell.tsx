@@ -1,13 +1,12 @@
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import type { ReactNode } from "react";
+import { lazy, Suspense, type ReactNode } from "react";
 import {
   Building2,
   CalendarClock,
   Home,
   LogIn,
   LogOut,
-  MessageCircleQuestion,
   Mic,
   ShieldCheck,
   Trophy,
@@ -15,10 +14,13 @@ import {
   Users,
 } from "lucide-react";
 import { AlGhufranLogo } from "@/components/AlGhufranLogo";
+import { CompactMosqueLogo } from "@/components/MosqueLogosCluster";
 import { PWAInstallButton } from "@/components/PWAInstallButton";
-import { logoutSession, publicMosquesQuery } from "@/lib/data";
-import { setActiveMosqueId, useActiveMosqueId } from "@/lib/mosque-context";
+import { publicMosquesPublicQuery } from "@/lib/public-queries";
+import { isAllMosquesId, setActiveMosqueId, useActiveMosqueId } from "@/lib/mosque-context";
 import { cn } from "@/lib/utils";
+
+const MosqueSwitcherDropdown = lazy(() => import("@/components/MosqueSwitcherDropdown"));
 
 type Role = "admin" | "teacher" | null;
 
@@ -26,7 +28,6 @@ const WORKSPACE_NAV = [
   { to: "/checkin", label: "الحضور", icon: Mic, roles: ["admin", "teacher"] },
   { to: "/students", label: "الطلاب", icon: Users, roles: ["admin", "teacher"] },
   { to: "/records", label: "السجل", icon: CalendarClock, roles: ["admin"] },
-  { to: "/assistant", label: "المساعد", icon: MessageCircleQuestion, roles: ["admin"] },
   { to: "/admin", label: "الإدارة", icon: ShieldCheck, roles: ["admin"] },
 ] as const;
 
@@ -42,6 +43,7 @@ export function AppShell({
   loginMosqueId,
   showBackToMosques = false,
   hideWorkspaceSwitcher = false,
+  hideMosqueTitle = false,
 }: {
   children: ReactNode;
   compact?: boolean | undefined;
@@ -54,20 +56,33 @@ export function AppShell({
   loginMosqueId?: string | undefined;
   showBackToMosques?: boolean | undefined;
   hideWorkspaceSwitcher?: boolean | undefined;
+  hideMosqueTitle?: boolean | undefined;
 }) {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const activeMosqueId = useActiveMosqueId();
 
   const mosquesListQuery = useQuery({
-    ...publicMosquesQuery(),
+    ...publicMosquesPublicQuery(),
     enabled: Boolean(role && isPrimaryAdmin),
   });
 
   const resolvedMosqueId = mosqueId ?? activeMosqueId;
-  const matchedMosque = (mosquesListQuery.data ?? []).find((m) => m.id === resolvedMosqueId);
-  const displayMosqueName = mosqueName ?? matchedMosque?.name ?? null;
-  const displayMosqueLogo = mosqueLogoUrl ?? matchedMosque?.logoUrl ?? null;
+  const isAllMosquesSelected = isPrimaryAdmin && isAllMosquesId(resolvedMosqueId);
+  const allMosques = mosquesListQuery.data ?? [];
+  const matchedMosque = isAllMosquesSelected
+    ? undefined
+    : allMosques.find((m) => m.id === resolvedMosqueId);
+  const displayMosqueName = isAllMosquesSelected
+    ? "كل المساجد"
+    : (mosqueName ?? matchedMosque?.name ?? null);
+  const displayMosqueLogo = isAllMosquesSelected
+    ? null
+    : (mosqueLogoUrl ?? matchedMosque?.logoUrl ?? null);
+  const showSwitcher = Boolean(
+    role && isPrimaryAdmin && !hideWorkspaceSwitcher && allMosques.length > 0,
+  );
+  const specificMosqueId = isAllMosquesSelected ? null : resolvedMosqueId;
 
   const baseNav = role
     ? WORKSPACE_NAV.filter((n) => (n.roles as readonly string[]).includes(role)).map((item) =>
@@ -84,28 +99,16 @@ export function AppShell({
 
   const signOut = async () => {
     await qc.cancelQueries();
+    const { logoutSession } = await import("@/lib/data");
     await logoutSession().catch(() => {});
     qc.clear();
     navigate({ to: "/auth", replace: true });
   };
 
-  const handleMosqueSwitch = async (nextId: string) => {
+  const handleMosqueSwitch = (nextId: string) => {
     if (!nextId || nextId === resolvedMosqueId) return;
     setActiveMosqueId(nextId);
-    await Promise.all([
-      qc.invalidateQueries({ queryKey: ["students"] }),
-      qc.invalidateQueries({ queryKey: ["attendance"] }),
-      qc.invalidateQueries({ queryKey: ["settings"] }),
-      qc.invalidateQueries({ queryKey: ["teacher-entry"] }),
-      qc.invalidateQueries({ queryKey: ["staff-accounts"] }),
-      qc.invalidateQueries({ queryKey: ["my-day-recordings"] }),
-      qc.invalidateQueries({ queryKey: ["student-attendance"] }),
-      qc.invalidateQueries({ queryKey: ["teacher-day-recordings"] }),
-      qc.invalidateQueries({ queryKey: ["assistant-chat"] }),
-    ]);
   };
-
-  const allMosques = mosquesListQuery.data ?? [];
 
   return (
     <div
@@ -116,70 +119,103 @@ export function AppShell({
     >
       <div aria-hidden className="stars pointer-events-none fixed inset-0 opacity-80" />
 
-      <div className="relative mx-auto flex max-w-4xl flex-wrap items-center justify-between gap-2 px-4 pt-4 text-sm">
+      <div className="relative mx-auto max-w-4xl px-4 pt-3.5 text-sm">
         {role ? (
-          <>
-            <div className="flex min-w-0 items-center gap-2">
-              <span className="min-w-0 truncate text-muted-foreground">
-                {isPrimaryAdmin ? "المدير الأساسي" : role === "admin" ? "المدير" : "المعلم"}
-                {userName ? ` · ${userName}` : ""}
-              </span>
-              {isPrimaryAdmin && !hideWorkspaceSwitcher && allMosques.length > 0 && (
-                <select
-                  aria-label="اختيار المسجد النشط"
-                  value={resolvedMosqueId ?? ""}
-                  onChange={(e) => void handleMosqueSwitch(e.target.value)}
-                  className="max-w-[11rem] rounded-xl border border-primary/35 bg-background/70 px-2.5 py-1 text-xs font-medium text-foreground focus:outline-none focus:ring-2 focus:ring-primary sm:max-w-[14rem]"
-                >
-                  {!resolvedMosqueId && <option value="">اختر مسجلاً...</option>}
-                  {allMosques.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.name}
-                    </option>
-                  ))}
-                </select>
+          <div className="flex flex-col gap-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex min-w-0 flex-1 items-center gap-2">
+                <span className="inline-flex h-6 shrink-0 items-center rounded-full border border-primary/30 bg-primary/10 px-2 text-[11px] font-semibold text-primary">
+                  {isPrimaryAdmin ? "المدير الأساسي" : role === "admin" ? "المدير" : "المعلم"}
+                </span>
+                {userName && (
+                  <span className="min-w-0 truncate text-xs font-medium text-foreground/90 sm:text-sm">
+                    {userName}
+                  </span>
+                )}
+              </div>
+
+              {showSwitcher && (
+                <div className="hidden md:block">
+                  <Suspense
+                    fallback={
+                      <div className="h-[3.25rem] w-[15.5rem] animate-pulse rounded-2xl border border-primary/25 bg-card/60" />
+                    }
+                  >
+                    <MosqueSwitcherDropdown
+                      mosques={allMosques}
+                      value={resolvedMosqueId}
+                      onChange={handleMosqueSwitch}
+                    />
+                  </Suspense>
+                </div>
               )}
+
+              <div className="flex shrink-0 items-center gap-1">
+                <PWAInstallButton compact />
+                {isPrimaryAdmin && (
+                  <Link
+                    to="/overview"
+                    title="لوحة جميع المساجد"
+                    aria-label="لوحة جميع المساجد"
+                    className="flex size-8 items-center justify-center rounded-xl border border-border/60 bg-card/45 text-muted-foreground transition-colors hover:border-primary/40 hover:bg-primary/10 hover:text-primary sm:h-8 sm:w-auto sm:gap-1.5 sm:px-2.5"
+                  >
+                    <Building2 className="size-4" />
+                    <span className="hidden text-xs sm:inline">المساجد</span>
+                  </Link>
+                )}
+                {specificMosqueId ? (
+                  <Link
+                    to="/mosque/$mosqueId"
+                    params={{ mosqueId: specificMosqueId }}
+                    title="صفحة النتائج"
+                    aria-label="صفحة النتائج"
+                    className="flex size-8 items-center justify-center rounded-xl border border-border/60 bg-card/45 text-muted-foreground transition-colors hover:border-primary/40 hover:bg-primary/10 hover:text-primary sm:h-8 sm:w-auto sm:gap-1.5 sm:px-2.5"
+                  >
+                    <Trophy className="size-4" />
+                    <span className="hidden text-xs sm:inline">النتائج</span>
+                  </Link>
+                ) : (
+                  <Link
+                    to="/"
+                    title="الرئيسية"
+                    aria-label="الرئيسية"
+                    className="flex size-8 items-center justify-center rounded-xl border border-border/60 bg-card/45 text-muted-foreground transition-colors hover:border-primary/40 hover:bg-primary/10 hover:text-primary sm:h-8 sm:w-auto sm:gap-1.5 sm:px-2.5"
+                  >
+                    <Home className="size-4" />
+                    <span className="hidden text-xs sm:inline">الرئيسية</span>
+                  </Link>
+                )}
+                <button
+                  type="button"
+                  onClick={signOut}
+                  title="خروج"
+                  aria-label="خروج"
+                  className="flex h-8 cursor-pointer items-center gap-1 rounded-xl border border-border/60 bg-card/45 px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:border-destructive/40 hover:bg-destructive/10 hover:text-destructive"
+                >
+                  <LogOut className="size-3.5" />
+                  <span className="hidden sm:inline">خروج</span>
+                </button>
+              </div>
             </div>
-            <div className="flex shrink-0 items-center gap-1">
-              <PWAInstallButton compact />
-              {isPrimaryAdmin && (
-                <Link
-                  to="/overview"
-                  className="flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-muted-foreground hover:text-primary sm:px-3"
+
+            {showSwitcher && (
+              <div className="md:hidden">
+                <Suspense
+                  fallback={
+                    <div className="h-[3.25rem] w-full animate-pulse rounded-2xl border border-primary/25 bg-card/60" />
+                  }
                 >
-                  <Building2 className="size-4" />
-                  <span className="hidden sm:inline">كل المساجد</span>
-                </Link>
-              )}
-              {resolvedMosqueId ? (
-                <Link
-                  to="/mosque/$mosqueId"
-                  params={{ mosqueId: resolvedMosqueId }}
-                  className="flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-muted-foreground hover:text-primary sm:px-3"
-                >
-                  <Trophy className="size-4" />
-                  <span className="hidden sm:inline">النتائج</span>
-                </Link>
-              ) : (
-                <Link
-                  to="/"
-                  className="flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-muted-foreground hover:text-primary sm:px-3"
-                >
-                  <Home className="size-4" />
-                  <span className="hidden sm:inline">الرئيسية</span>
-                </Link>
-              )}
-              <button
-                type="button"
-                onClick={signOut}
-                className="flex cursor-pointer items-center gap-1.5 rounded-full px-2.5 py-1.5 text-muted-foreground hover:text-destructive sm:px-3"
-              >
-                <LogOut className="size-4" /> خروج
-              </button>
-            </div>
-          </>
+                  <MosqueSwitcherDropdown
+                    mosques={allMosques}
+                    value={resolvedMosqueId}
+                    onChange={handleMosqueSwitch}
+                  />
+                </Suspense>
+              </div>
+            )}
+          </div>
         ) : (
-          <>
+          <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <PWAInstallButton />
               {showBackToMosques && (
@@ -199,18 +235,38 @@ export function AppShell({
             >
               <LogIn className="size-4" /> دخول الإدارة
             </Link>
-          </>
+          </div>
         )}
       </div>
 
-      <header className="relative mx-auto flex max-w-4xl flex-col items-center px-5 pt-3 text-center">
+      <header className="relative mx-auto flex max-w-4xl flex-col items-center px-5 pt-4 text-center">
         <Link to="/" className="group flex flex-col items-center">
-          <AlGhufranLogo
-            src={displayMosqueLogo || "/assets/aistudio/5810063434425504094_120_6cb7dc45.jpg"}
-            alt={displayMosqueName ?? "فرسان الفجر"}
-            compact={compact}
-            className="transition-transform duration-500 group-hover:scale-[1.03]"
-          />
+          {isAllMosquesSelected && !hideMosqueTitle && allMosques.length > 0 ? (
+            <div className="flex flex-wrap items-center justify-center gap-2.5">
+              {allMosques.map((m) => (
+                <div
+                  key={m.id}
+                  className="flex flex-col items-center gap-1 transition-transform duration-300 group-hover:scale-[1.03]"
+                >
+                  <CompactMosqueLogo
+                    src={m.logoUrl}
+                    alt={m.name}
+                    className={cn(
+                      "rounded-2xl border-primary/40 shadow-[0_10px_28px_-12px_rgba(0,0,0,0.7)]",
+                      compact ? "size-14 sm:size-16" : "size-16 sm:size-20",
+                    )}
+                  />
+                </div>
+              ))}
+            </div>
+          ) : (
+            <AlGhufranLogo
+              src={displayMosqueLogo || "/assets/aistudio/5810063434425504094_120_6cb7dc45.jpg"}
+              alt={hideMosqueTitle ? "فرسان الفجر" : (displayMosqueName ?? "فرسان الفجر")}
+              compact={compact}
+              className="transition-transform duration-500 group-hover:scale-[1.03]"
+            />
+          )}
           <h1
             className={cn(
               // Generous line height + bottom padding: gradient-clipped text otherwise cuts off the letters' tails.
@@ -218,10 +274,14 @@ export function AppShell({
               compact ? "mt-1.5 text-3xl" : "mt-3 text-4xl md:text-5xl",
             )}
           >
-            {displayMosqueName ?? "فرسان الفجر"}
+            {hideMosqueTitle ? "فرسان الفجر" : (displayMosqueName ?? "فرسان الفجر")}
           </h1>
-          {displayMosqueName && (
-            <p className="-mt-1 text-xs font-medium text-muted-foreground">برنامج فرسان الفجر</p>
+          {!hideMosqueTitle && displayMosqueName && (
+            <p className="-mt-1 text-xs font-medium text-muted-foreground">
+              {isAllMosquesSelected
+                ? `برنامج فرسان الفجر · ${allMosques.length} مساجد`
+                : "برنامج فرسان الفجر"}
+            </p>
           )}
         </Link>
         {nav.length > 1 && (

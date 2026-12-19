@@ -1,12 +1,14 @@
 import type { AttendanceRow, Student } from "./types";
 import { formatDateShort } from "./arabic";
 
+export function resolveStudentRoleLabel(
+  student: Pick<Student, "hidden_from_public">,
+): "معلم" | "طالب" {
+  return student.hidden_from_public ? "معلم" : "طالب";
+}
+
 /** Build an RTL Excel workbook: a students × days grid plus a per-student list of days. */
-export async function downloadAttendanceExcel(
-  students: Student[],
-  attendance: AttendanceRow[],
-  label: string,
-) {
+export async function buildAttendanceWorkbook(students: Student[], attendance: AttendanceRow[]) {
   const ExcelJS = (await import("exceljs")).default;
   const wb = new ExcelJS.Workbook();
   wb.creator = "فرسان الفجر";
@@ -24,21 +26,27 @@ export async function downloadAttendanceExcel(
 
   // Sheet 1: grid
   const grid = wb.addWorksheet("جدول الحضور", {
-    views: [{ rightToLeft: true, state: "frozen", xSplit: 3, ySplit: 1 }],
+    views: [{ rightToLeft: true, state: "frozen", xSplit: 4, ySplit: 1 }],
   });
   grid.columns = [
     { header: "#", key: "n", width: 6 },
     { header: "الاسم والكنية", key: "name", width: 32 },
+    { header: "الصفة", key: "roleLabel", width: 12 },
     { header: "عدد أيام الحضور", key: "total", width: 16 },
     ...dates.map((d) => ({ header: `${formatDateShort(d)}\n${d}`, key: d, width: 14 })),
   ];
   students.forEach((s, i) => {
     const days = byStudent.get(s.id) ?? new Set<string>();
-    const row: Record<string, string | number> = { n: i + 1, name: s.full_name, total: days.size };
+    const row: Record<string, string | number> = {
+      n: i + 1,
+      name: s.full_name,
+      roleLabel: resolveStudentRoleLabel(s),
+      total: days.size,
+    };
     for (const d of dates) row[d] = days.has(d) ? "✓" : "";
     const r = grid.addRow(row);
     dates.forEach((d, j) => {
-      if (days.has(d)) r.getCell(4 + j).fill = green;
+      if (days.has(d)) r.getCell(5 + j).fill = green;
     });
   });
   const header = grid.getRow(1);
@@ -55,12 +63,19 @@ export async function downloadAttendanceExcel(
   list.columns = [
     { header: "#", key: "n", width: 6 },
     { header: "الاسم والكنية", key: "name", width: 32 },
+    { header: "الصفة", key: "roleLabel", width: 12 },
     { header: "عدد الأيام", key: "total", width: 12 },
     { header: "الأيام التي حضر بها", key: "days", width: 90 },
   ];
   students.forEach((s, i) => {
     const days = [...(byStudent.get(s.id) ?? [])].sort();
-    list.addRow({ n: i + 1, name: s.full_name, total: days.length, days: days.join("   ،   ") });
+    list.addRow({
+      n: i + 1,
+      name: s.full_name,
+      roleLabel: resolveStudentRoleLabel(s),
+      total: days.length,
+      days: days.join("   ،   "),
+    });
   });
   list.getRow(1).font = { bold: true, color: { argb: "FF141A2E" } };
   list.getRow(1).fill = gold;
@@ -68,6 +83,15 @@ export async function downloadAttendanceExcel(
     row.alignment = { vertical: "middle", wrapText: true, horizontal: "right" };
   });
 
+  return wb;
+}
+
+export async function downloadAttendanceExcel(
+  students: Student[],
+  attendance: AttendanceRow[],
+  label: string,
+) {
+  const wb = await buildAttendanceWorkbook(students, attendance);
   const buf = await wb.xlsx.writeBuffer();
   const blob = new Blob([buf], {
     type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -88,11 +112,7 @@ export interface MosqueAttendanceReport {
   attendance: AttendanceRow[];
 }
 
-export async function downloadMultiMosqueAttendanceExcel(
-  reports: MosqueAttendanceReport[],
-  startDate: string,
-  endDate: string,
-) {
+export async function buildMultiMosqueAttendanceWorkbook(reports: MosqueAttendanceReport[]) {
   const ExcelJS = (await import("exceljs")).default;
   const wb = new ExcelJS.Workbook();
   wb.creator = "فرسان الفجر";
@@ -114,7 +134,7 @@ export async function downloadMultiMosqueAttendanceExcel(
     }
 
     const grid = wb.addWorksheet(sheetName, {
-      views: [{ rightToLeft: true, state: "frozen", xSplit: 3, ySplit: 1 }],
+      views: [{ rightToLeft: true, state: "frozen", xSplit: 4, ySplit: 1 }],
     });
 
     const dates = [...new Set(report.attendance.map((a) => a.attended_on))].sort();
@@ -128,6 +148,7 @@ export async function downloadMultiMosqueAttendanceExcel(
     grid.columns = [
       { header: "#", key: "n", width: 6 },
       { header: "الاسم والكنية", key: "name", width: 32 },
+      { header: "الصفة", key: "roleLabel", width: 12 },
       { header: "عدد أيام الحضور", key: "total", width: 16 },
       ...dates.map((d) => ({ header: `${formatDateShort(d)}\n${d}`, key: d, width: 14 })),
     ];
@@ -137,12 +158,13 @@ export async function downloadMultiMosqueAttendanceExcel(
       const row: Record<string, string | number> = {
         n: i + 1,
         name: s.full_name,
+        roleLabel: resolveStudentRoleLabel(s),
         total: days.size,
       };
       for (const d of dates) row[d] = days.has(d) ? "✓" : "";
       const r = grid.addRow(row);
       dates.forEach((d, j) => {
-        if (days.has(d)) r.getCell(4 + j).fill = green;
+        if (days.has(d)) r.getCell(5 + j).fill = green;
       });
     });
 
@@ -156,6 +178,15 @@ export async function downloadMultiMosqueAttendanceExcel(
     });
   }
 
+  return wb;
+}
+
+export async function downloadMultiMosqueAttendanceExcel(
+  reports: MosqueAttendanceReport[],
+  startDate: string,
+  endDate: string,
+) {
+  const wb = await buildMultiMosqueAttendanceWorkbook(reports);
   const buf = await wb.xlsx.writeBuffer();
   const blob = new Blob([buf], {
     type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
