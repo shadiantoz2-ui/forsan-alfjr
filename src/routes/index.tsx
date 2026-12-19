@@ -143,7 +143,7 @@ function MosqueDirectoryPage() {
             onChange={(e) => setSearch(e.target.value)}
             placeholder="ابحث عن اسم المسجد..."
             aria-label="ابحث عن اسم المسجد"
-            className="h-12 rounded-2xl bg-background/45 pr-10 pl-10 text-base"
+            className="h-12 rounded-2xl bg-background/45 pr-10 pl-10 text-base [&::-webkit-search-cancel-button]:hidden [&::-webkit-search-decoration]:hidden"
           />
           {search && (
             <button

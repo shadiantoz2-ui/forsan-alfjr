@@ -240,7 +240,7 @@ function AllMosquesPublicResultsPage() {
                     onChange={(e) => setSearchQuery(e.target.value)}
                     placeholder="ابحث عن اسم طالب في جميع المساجد..."
                     aria-label="ابحث عن اسم طالب في جميع المساجد"
-                    className="h-12 rounded-2xl border-primary/35 bg-background/50 pr-10 pl-10 text-base focus-visible:border-primary"
+                    className="h-12 rounded-2xl border-primary/35 bg-background/50 pr-10 pl-10 text-base focus-visible:border-primary [&::-webkit-search-cancel-button]:hidden [&::-webkit-search-decoration]:hidden"
                   />
                   {searchQuery && (
                     <button

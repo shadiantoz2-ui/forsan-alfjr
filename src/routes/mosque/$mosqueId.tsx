@@ -179,6 +179,12 @@ function MosquePublicResultsPage() {
               <Trophy className="size-6 text-primary" /> نتائج الحضور — {data.mosque.name}
             </h2>
             <div className="flex items-center gap-2">
+              <Link
+                to="/"
+                className="inline-flex items-center gap-1.5 text-xs text-muted-foreground hover:text-primary"
+              >
+                <ArrowRight className="size-3.5" /> كل المساجد
+              </Link>
               {data.rows.length > 0 && (
                 <button
                   type="button"
@@ -199,12 +205,6 @@ function MosquePublicResultsPage() {
                   )}
                 </button>
               )}
-              <Link
-                to="/"
-                className="inline-flex items-center gap-1.5 text-xs text-muted-foreground hover:text-primary"
-              >
-                <ArrowRight className="size-3.5" /> كل المساجد
-              </Link>
             </div>
           </div>
 
@@ -219,7 +219,7 @@ function MosquePublicResultsPage() {
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="ابحث عن اسم الطالب..."
                   aria-label="ابحث عن اسم الطالب"
-                  className="h-12 rounded-2xl border-primary/35 bg-background/50 pr-10 pl-10 text-base focus-visible:border-primary"
+                  className="h-12 rounded-2xl border-primary/35 bg-background/50 pr-10 pl-10 text-base focus-visible:border-primary [&::-webkit-search-cancel-button]:hidden [&::-webkit-search-decoration]:hidden"
                 />
                 {searchQuery && (
                   <button
