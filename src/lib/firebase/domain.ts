@@ -335,3 +335,121 @@ export function formatAttendanceRecorderLabel(recordedByName?: string | null): s
   const clean = recordedByName?.trim();
   return clean ? clean : "غير معروف";
 }
+
+export interface HiddenVisibilityUpdateResult {
+  persistedInFirestore: boolean;
+  storageMode?: "hidden_students" | "student_field";
+  failureReason?: "rules_outdated" | "doc_schema" | "wrong_mosque" | "other";
+  errorCode?: string;
+  errorMessage?: string;
+  schemaIssues?: string[];
+}
+
+/**
+ * Resolves whether a student is hidden from public leaderboards using the shared
+ * `hidden_students` Firestore subcollection as the primary source of truth while
+ * remaining backward-compatible with legacy `hidden_from_public` boolean flags.
+ */
+export function isStudentHiddenBySources(
+  studentId: string,
+  hiddenCollectionIds: ReadonlySet<string> | null | undefined,
+  legacyHiddenField: unknown,
+): boolean {
+  if (hiddenCollectionIds?.has(studentId)) return true;
+  if (legacyHiddenField === true) return true;
+  return false;
+}
+
+const STUDENT_REQUIRED_KEYS = [
+  "mosqueId",
+  "full_name",
+  "normalized_name",
+  "createdAt",
+  "updatedAt",
+  "createdByUid",
+] as const;
+
+const STUDENT_ALLOWED_KEYS = new Set<string>([...STUDENT_REQUIRED_KEYS, "hidden_from_public"]);
+
+function isTimestampLike(value: unknown): boolean {
+  if (value instanceof Date) return !Number.isNaN(value.getTime());
+  if (typeof value === "object" && value !== null) {
+    const candidate = value as { toDate?: unknown; seconds?: unknown };
+    if (typeof candidate.toDate === "function") return true;
+    if (typeof candidate.seconds === "number" && Number.isFinite(candidate.seconds)) return true;
+  }
+  return false;
+}
+
+/**
+ * Checks whether an existing Firestore student document matches the strict `isValidStudent`
+ * validation in firestore.rules so permission-denied errors can distinguish legacy schema
+ * mismatches from outdated published rules.
+ */
+export function diagnoseStudentDocForRules(
+  data: Record<string, unknown>,
+  mosqueId: string,
+): string[] {
+  const issues: string[] = [];
+  const keys = Object.keys(data);
+
+  for (const req of STUDENT_REQUIRED_KEYS) {
+    if (!(req in data)) {
+      issues.push(`حقل مفقود: ${req}`);
+    }
+  }
+
+  for (const key of keys) {
+    if (!STUDENT_ALLOWED_KEYS.has(key)) {
+      issues.push(`حقل غير متوقع: ${key}`);
+    }
+  }
+
+  if (
+    "mosqueId" in data &&
+    (typeof data["mosqueId"] !== "string" || data["mosqueId"] !== mosqueId)
+  ) {
+    issues.push("عدم تطابق mosqueId");
+  }
+
+  if (
+    "full_name" in data &&
+    (typeof data["full_name"] !== "string" ||
+      data["full_name"].length < 2 ||
+      data["full_name"].length > 120)
+  ) {
+    issues.push("صيغة full_name غير مطابقة");
+  }
+
+  if (
+    "normalized_name" in data &&
+    (typeof data["normalized_name"] !== "string" ||
+      data["normalized_name"].length < 2 ||
+      data["normalized_name"].length > 120)
+  ) {
+    issues.push("صيغة normalized_name غير مطابقة");
+  }
+
+  if ("hidden_from_public" in data && typeof data["hidden_from_public"] !== "boolean") {
+    issues.push("حقل hidden_from_public ليس منطقياً");
+  }
+
+  if ("createdAt" in data && !isTimestampLike(data["createdAt"])) {
+    issues.push("createdAt ليس Timestamp");
+  }
+
+  if ("updatedAt" in data && !isTimestampLike(data["updatedAt"])) {
+    issues.push("updatedAt ليس Timestamp");
+  }
+
+  if (
+    "createdByUid" in data &&
+    (typeof data["createdByUid"] !== "string" ||
+      data["createdByUid"].length < 1 ||
+      data["createdByUid"].length > 128)
+  ) {
+    issues.push("صيغة createdByUid غير مطابقة");
+  }
+
+  return issues;
+}

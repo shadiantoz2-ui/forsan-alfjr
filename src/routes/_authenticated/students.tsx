@@ -1,6 +1,14 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { memo, useCallback, useDeferredValue, useMemo, useState, type FormEvent } from "react";
+import {
+  memo,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useState,
+  type FormEvent,
+} from "react";
 import {
   AlertTriangle,
   CalendarDays,
@@ -65,6 +73,7 @@ import {
   sharedStudentsQuery,
   studentAttendanceQuery,
   studentsQuery,
+  subscribeHiddenStudentIds,
   teacherEntryQuery,
 } from "@/lib/data";
 import {
@@ -359,6 +368,40 @@ function StudentsPage() {
     [allMosquesStudentsResult.data, isAllMosques, studentsResult.data],
   );
   const qc = useQueryClient();
+  const mosqueIdsCsv = useMemo(
+    () => (isAllMosques ? allMosques.map((m) => m.id).join(",") : (activeMosqueId ?? "")),
+    [activeMosqueId, allMosques, isAllMosques],
+  );
+
+  // Keep hidden student (teacher) markers synced live across all admin accounts and devices.
+  useEffect(() => {
+    if (!isAdmin || !mosqueIdsCsv) return;
+    const ids = mosqueIdsCsv.split(",").filter(Boolean);
+    const unsubs = ids.map((mId) =>
+      subscribeHiddenStudentIds(mId, (hiddenIds) => {
+        const applyForMosque = (old: Student[] | undefined): Student[] | undefined => {
+          if (!old) return old;
+          let changed = false;
+          const next = old.map((s) => {
+            const belongs = !s.homeMosqueId || s.homeMosqueId === mId;
+            if (!belongs) return s;
+            const shouldHide = hiddenIds.has(s.id);
+            const currentlyHidden = Boolean(s.hidden_from_public);
+            if (shouldHide === currentlyHidden) return s;
+            changed = true;
+            return { ...s, hidden_from_public: shouldHide || undefined };
+          });
+          return changed ? next : old;
+        };
+        qc.setQueryData<Student[]>(["students", mId], applyForMosque);
+        qc.setQueryData<Student[]>(["shared-students", "with-hidden"], applyForMosque);
+        qc.setQueryData<Student[]>(["shared-students"], applyForMosque);
+      }),
+    );
+    return () => {
+      for (const unsub of unsubs) unsub();
+    };
+  }, [isAdmin, mosqueIdsCsv, qc]);
 
   const [addOpen, setAddOpen] = useState(false);
   const [addTargetMosqueId, setAddTargetMosqueId] = useState<string>("");
@@ -669,6 +712,22 @@ function StudentsPage() {
       setTogglingVisibilityId(student.id);
       try {
         const res = await setStudentHiddenFromPublic(student.id, nextHidden, targetMosqueId, qc);
+        if (!res.persistedInFirestore) {
+          const actionLabel = nextHidden ? "إخفاء" : "إظهار";
+          let message: string;
+          if (res.failureReason === "doc_schema" && res.schemaIssues?.length) {
+            message = `لم يُحفظ ${actionLabel} ${student.full_name} في القاعدة لأن سجل الطالب يحتوي بيانات قديمة (${res.schemaIssues.join("، ")}).`;
+          } else if (res.failureReason === "wrong_mosque") {
+            message = `تعديل طلاب مسجد آخر يتطلب صلاحية مدير ذلك المسجد أو مدير أساسي.`;
+          } else if (res.failureReason === "other") {
+            const detail = res.errorMessage || res.errorCode || "خطأ غير متوقع";
+            message = `تعذّر حفظ ${actionLabel} ${student.full_name} في Firestore: ${detail}`;
+          } else {
+            message = `تعذّر حفظ ${actionLabel} ${student.full_name} لكل المدراء والأجهزة (${res.errorCode ?? "permission-denied"}). يرجى نشر قاعدة hidden_students الجديدة على ai-studio-forsanalfjr-1f335766-3aed-4dbd-a3b7-471b9ea7d0e9.`;
+          }
+          toast.error(message, { duration: 9000 });
+          return;
+        }
         qc.setQueryData<Student[]>(["shared-students", "with-hidden"], (prev) =>
           prev
             ? prev.map((item) =>
@@ -679,20 +738,11 @@ function StudentsPage() {
             : prev,
         );
         void qc.invalidateQueries({ queryKey: ["public-results"] });
-        if (!res.persistedInFirestore) {
-          toast.warning(
-            nextHidden
-              ? `تم إخفاء ${student.full_name} على هذا الجهاز، لكن لحفظه دائماً على جميع الأجهزة يجب نشر تحديث قواعد Firestore.`
-              : `تم تحديث حالة ${student.full_name} محلياً، يُرجى نشر تحديث قواعد Firestore للحفظ الدائم.`,
-            { duration: 6000 },
-          );
-        } else {
-          toast.success(
-            nextHidden
-              ? `تم إخفاء ${student.full_name} عن صفحة المسجد (معلم)`
-              : `تم إظهار ${student.full_name} في صفحة المسجد`,
-          );
-        }
+        toast.success(
+          nextHidden
+            ? `تم إخفاء ${student.full_name} لجميع المدراء والأجهزة (معلم)`
+            : `تم إظهار ${student.full_name} لجميع المدراء والأجهزة`,
+        );
       } catch (err) {
         toast.error(err instanceof Error ? err.message : "تعذّر تحديث حالة الظهور");
       } finally {

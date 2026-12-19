@@ -9,6 +9,7 @@ import {
   signInStaffWithCredentials,
   signOutFirebase,
 } from "./firebase/auth";
+import type { HiddenVisibilityUpdateResult } from "./firebase/domain";
 import {
   addStudentAndRecordAttendanceFirestore,
   addStudentFirestore,
@@ -45,6 +46,7 @@ import {
   setAllMosquesResultsPublicFirestore,
   setMosqueSettingsFirestore,
   setStudentHiddenFromPublicFirestore,
+  subscribeHiddenStudentIdsFirestore,
   updateMosqueFirestore,
   updateStaffAccountFirestore,
   type DayRow,
@@ -431,9 +433,16 @@ export async function setStudentHiddenFromPublic(
   hidden: boolean,
   mosqueIdOverride?: string | null,
   qc?: QueryClient,
-): Promise<{ persistedInFirestore: boolean }> {
+): Promise<HiddenVisibilityUpdateResult> {
   const mosqueId = requireClientMosqueId(mosqueIdOverride);
   return setStudentHiddenFromPublicFirestore(mosqueId, id, hidden, qc);
+}
+
+export function subscribeHiddenStudentIds(
+  mosqueId: string,
+  onUpdate: (hiddenIds: Set<string>) => void,
+): () => void {
+  return subscribeHiddenStudentIdsFirestore(mosqueId, onUpdate);
 }
 
 export async function mergeStudents(

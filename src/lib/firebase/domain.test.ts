@@ -6,8 +6,10 @@ import {
   canEditStaffAccount,
   canRoleEnterData,
   computePublicLeaderboard,
+  diagnoseStudentDocForRules,
   emailDocKey,
   formatAttendanceRecorderLabel,
+  isStudentHiddenBySources,
   normalizePastAttendanceDates,
   resolveRoleForAccount,
   STAFF_LIMITS,
@@ -248,5 +250,43 @@ describe("Firebase Staff & Attendance Domain", () => {
       canCreatePrimaryAdmin({ role: "admin", isPrimaryAdmin: false, isBootstrapAdmin: false }),
     ).toBe(false);
     expect(canCreatePrimaryAdmin({ role: "teacher", isPrimaryAdmin: false })).toBe(false);
+  });
+
+  it("diagnoses student document fields against firestore.rules isValidStudent", () => {
+    const validDoc = {
+      mosqueId: "mosque_1",
+      full_name: "أحمد محمد علي",
+      normalized_name: "احمد محمد علي",
+      hidden_from_public: true,
+      createdAt: { seconds: 1700000000, toDate: () => new Date() },
+      updatedAt: { seconds: 1700000000, toDate: () => new Date() },
+      createdByUid: "uid_admin_1",
+    };
+    expect(diagnoseStudentDocForRules(validDoc, "mosque_1")).toEqual([]);
+
+    const legacyIssues = diagnoseStudentDocForRules(
+      {
+        mosqueId: "mosque_other",
+        full_name: "أحمد محمد",
+        normalized_name: "احمد محمد",
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: { seconds: 1700000000 },
+        legacy_flag: true,
+      },
+      "mosque_1",
+    );
+    expect(legacyIssues).toContain("حقل مفقود: createdByUid");
+    expect(legacyIssues).toContain("حقل غير متوقع: legacy_flag");
+    expect(legacyIssues).toContain("عدم تطابق mosqueId");
+    expect(legacyIssues).toContain("createdAt ليس Timestamp");
+  });
+
+  it("resolves hidden state from shared hidden_students collection and legacy student flag", () => {
+    const hiddenIds = new Set(["s_hidden"]);
+    expect(isStudentHiddenBySources("s_hidden", hiddenIds, undefined)).toBe(true);
+    expect(isStudentHiddenBySources("s_hidden", hiddenIds, false)).toBe(true);
+    expect(isStudentHiddenBySources("s_legacy", hiddenIds, true)).toBe(true);
+    expect(isStudentHiddenBySources("s_visible", hiddenIds, false)).toBe(false);
+    expect(isStudentHiddenBySources("s_visible", null, undefined)).toBe(false);
   });
 });

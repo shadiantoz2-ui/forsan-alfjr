@@ -50,6 +50,7 @@ test("blocks privilege escalation and ghost fields across all multi-mosque entit
     "isValidBootstrapConfig",
     "isValidLoginAlias",
     "isValidStudent",
+    "isValidHiddenStudent",
     "isValidAttendance",
     "isValidGlobalAttendance",
     "isValidPublicResults",
@@ -216,6 +217,7 @@ test("keeps firebase-blueprint.json multi-mosque collections aligned with firest
   for (const expected of [
     "/mosques/{mosqueId}",
     "/mosques/{mosqueId}/students/{studentId}",
+    "/mosques/{mosqueId}/hidden_students/{studentId}",
     "/mosques/{mosqueId}/attendance/{attendanceId}",
     "/mosques/{mosqueId}/public_results/{docId}",
     "/staff_accounts/{accountId}",
@@ -230,6 +232,7 @@ test("keeps firebase-blueprint.json multi-mosque collections aligned with firest
   for (const entity of [
     "Mosque",
     "MosqueStudent",
+    "HiddenStudent",
     "MosqueAttendance",
     "GlobalAttendance",
     "MosquePublicResults",

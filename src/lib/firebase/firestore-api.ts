@@ -7,6 +7,7 @@ import {
   getDoc,
   getDocs,
   limit,
+  onSnapshot,
   orderBy,
   query,
   serverTimestamp,
@@ -50,7 +51,9 @@ import {
   canEditStaffAccount,
   canRoleEnterData,
   computePublicLeaderboard,
+  diagnoseStudentDocForRules,
   emailDocKey,
+  isStudentHiddenBySources,
   MOSQUE_LIMITS,
   normalizeEmail,
   normalizePastAttendanceDates,
@@ -60,6 +63,7 @@ import {
   validateMosqueInput,
   validateStaffAccountInput,
   validateStudentDisplayName,
+  type HiddenVisibilityUpdateResult,
   type StaffAccount,
   type StaffRole,
 } from "./domain";
@@ -278,112 +282,42 @@ export function clearFirestoreSessionCache(): void {
   studentAttCompoundUnsupported = false;
 }
 
-const HIDDEN_IDS_CACHE_TTL_MS = 60_000;
-const HIDDEN_IDS_LOCAL_KEY_PREFIX = "rijal_hidden_students_v1:";
+const HIDDEN_IDS_CACHE_TTL_MS = 15_000;
+const LEGACY_HIDDEN_IDS_LOCAL_KEY_PREFIX = "rijal_hidden_students_v1:";
 
-function readLocalHiddenStudentIds(mosqueId: string): Set<string> {
-  if (typeof window === "undefined" || !mosqueId) return new Set();
-  try {
-    const raw = window.localStorage.getItem(`${HIDDEN_IDS_LOCAL_KEY_PREFIX}${mosqueId}`);
-    if (!raw) return new Set();
-    const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) return new Set();
-    return new Set(
-      parsed.filter((id): id is string => typeof id === "string" && id.trim().length > 0),
-    );
-  } catch {
-    return new Set();
-  }
-}
-
-function writeLocalHiddenStudentIds(mosqueId: string, ids: Set<string>): void {
+function clearLegacyLocalHiddenStudentIds(mosqueId: string): void {
   if (typeof window === "undefined" || !mosqueId) return;
   try {
-    const key = `${HIDDEN_IDS_LOCAL_KEY_PREFIX}${mosqueId}`;
-    if (ids.size === 0) {
-      window.localStorage.removeItem(key);
-    } else {
-      window.localStorage.setItem(key, JSON.stringify(Array.from(ids).sort()));
-    }
+    window.localStorage.removeItem(`${LEGACY_HIDDEN_IDS_LOCAL_KEY_PREFIX}${mosqueId}`);
   } catch {
-    /* ignore storage quota errors */
+    /* ignore storage access errors */
   }
 }
 
-function mergeLocalHiddenStudentId(mosqueId: string, studentId: string, hidden: boolean): void {
-  const next = readLocalHiddenStudentIds(mosqueId);
-  if (hidden) {
-    next.add(studentId);
-  } else {
-    next.delete(studentId);
-  }
-  writeLocalHiddenStudentIds(mosqueId, next);
-}
-
-function resolveEffectiveStudentHidden(
-  firestoreHiddenField: unknown,
-  studentId: string,
-  serverHiddenSet: Set<string> | null,
-  localHiddenSet: Set<string> | null,
-): boolean {
-  if (firestoreHiddenField === true) return true;
-  if (firestoreHiddenField === false) return false;
-  return Boolean(serverHiddenSet?.has(studentId) || localHiddenSet?.has(studentId));
-}
-
-async function fetchServerHiddenStudentIds(mosqueId: string): Promise<Set<string>> {
-  if (typeof window === "undefined" || !mosqueId) return new Set();
-  const localIds = readLocalHiddenStudentIds(mosqueId);
+export async function fetchHiddenStudentIdsFirestore(mosqueId: string): Promise<Set<string>> {
+  if (!mosqueId) return new Set();
   const cached = hiddenPublicIdsCache.get(mosqueId);
   if (cached && Date.now() - cached.fetchedAt < HIDDEN_IDS_CACHE_TTL_MS) {
-    const merged = new Set(cached.ids);
-    for (const id of localIds) merged.add(id);
-    return merged;
+    return new Set(cached.ids);
   }
   const existingFlight = hiddenPublicInFlight.get(mosqueId);
   if (existingFlight) return existingFlight;
 
   const task = (async () => {
     try {
-      const token = (await getQuickFirebaseIdToken()) ?? (await getFirebaseIdToken());
-      if (!token) {
-        const merged = new Set(cached?.ids ?? []);
-        for (const id of localIds) merged.add(id);
-        return merged;
-      }
-      const res = await raceWithTimeoutFallback(
-        apiJson<{ hiddenStudentIds?: string[] }>(
-          `/api/students?mosqueId=${encodeURIComponent(mosqueId)}`,
-          {
-            headers: { Authorization: `Bearer ${token}` },
-          },
-        ),
-        2_500,
-        null,
-        shouldBypassGrace(),
-      );
-      if (!res) {
-        const merged = new Set(cached?.ids ?? []);
-        for (const id of localIds) merged.add(id);
-        return merged;
-      }
-      const next = new Set(
-        Array.isArray(res.hiddenStudentIds)
-          ? res.hiddenStudentIds.filter(
-              (id): id is string => typeof id === "string" && id.length > 0,
-            )
-          : [],
-      );
-      // Never let an ephemeral server restart returning [] wipe out known hidden IDs.
-      for (const id of localIds) {
-        next.add(id);
+      const snap = await getDocs(collection(db, "mosques", mosqueId, "hidden_students"));
+      const next = new Set<string>();
+      for (const d of snap.docs) {
+        if (d.id) next.add(d.id);
       }
       hiddenPublicIdsCache.set(mosqueId, { fetchedAt: Date.now(), ids: next });
-      return next;
-    } catch {
-      const merged = new Set(cached?.ids ?? []);
-      for (const id of localIds) merged.add(id);
-      return merged;
+      clearLegacyLocalHiddenStudentIds(mosqueId);
+      return new Set(next);
+    } catch (err) {
+      if (!isPermissionDeniedError(err)) {
+        console.warn("Firestore hidden_students read failed:", { mosqueId, err });
+      }
+      return new Set(cached?.ids ?? []);
     } finally {
       hiddenPublicInFlight.delete(mosqueId);
     }
@@ -391,6 +325,33 @@ async function fetchServerHiddenStudentIds(mosqueId: string): Promise<Set<string
 
   hiddenPublicInFlight.set(mosqueId, task);
   return task;
+}
+
+export function subscribeHiddenStudentIdsFirestore(
+  mosqueId: string,
+  onUpdate: (hiddenIds: Set<string>) => void,
+): () => void {
+  if (typeof window === "undefined" || !mosqueId) {
+    return () => {};
+  }
+  const colRef = collection(db, "mosques", mosqueId, "hidden_students");
+  return onSnapshot(
+    colRef,
+    (snap) => {
+      const next = new Set<string>();
+      for (const d of snap.docs) {
+        if (d.id) next.add(d.id);
+      }
+      hiddenPublicIdsCache.set(mosqueId, { fetchedAt: Date.now(), ids: next });
+      clearLegacyLocalHiddenStudentIds(mosqueId);
+      onUpdate(new Set(next));
+    },
+    (err) => {
+      if (!isPermissionDeniedError(err)) {
+        console.warn("Firestore hidden_students subscription error:", { mosqueId, err });
+      }
+    },
+  );
 }
 
 function updateCachedHiddenStudentId(mosqueId: string, studentId: string, hidden: boolean): void {
@@ -806,6 +767,19 @@ export async function deleteMosqueFirestore(mosqueId: string): Promise<void> {
         batch.delete(d.ref);
       }
       await runWithRetry(() => batch.commit());
+    }
+
+    const hiddenSnap = await getDocs(collection(db, "mosques", mosqueId, "hidden_students")).catch(
+      () => null,
+    );
+    if (hiddenSnap && !hiddenSnap.empty) {
+      for (let i = 0; i < hiddenSnap.docs.length; i += DELETE_BATCH_LIMIT) {
+        const batch = writeBatch(db);
+        for (const d of hiddenSnap.docs.slice(i, i + DELETE_BATCH_LIMIT)) {
+          batch.delete(d.ref);
+        }
+        await runWithRetry(() => batch.commit()).catch(() => {});
+      }
     }
 
     for (const staffDoc of staffSnap.docs) {
@@ -2178,18 +2152,12 @@ export async function fetchStudentsFirestore(mosqueId: string): Promise<Student[
   try {
     const [snap, hiddenSet] = await Promise.all([
       getDocs(query(collection(db, "mosques", mosqueId, "students"), orderBy("full_name"))),
-      fetchServerHiddenStudentIds(mosqueId),
+      fetchHiddenStudentIdsFirestore(mosqueId),
     ]);
-    const localHiddenSet = readLocalHiddenStudentIds(mosqueId);
     const homeMosqueName = mosqueNameCache.get(mosqueId) || undefined;
     return snap.docs.map((d) => {
       const data = d.data();
-      const isHidden = resolveEffectiveStudentHidden(
-        data["hidden_from_public"],
-        d.id,
-        hiddenSet,
-        localHiddenSet,
-      );
+      const isHidden = isStudentHiddenBySources(d.id, hiddenSet, data["hidden_from_public"]);
       return {
         id: d.id,
         full_name: String(data["full_name"] ?? ""),
@@ -2217,17 +2185,11 @@ export async function fetchSharedStudentsFirestore(
       try {
         const [snap, hiddenSet] = await Promise.all([
           getDocs(collection(db, "mosques", mosque.id, "students")),
-          includeHiddenStatus ? fetchServerHiddenStudentIds(mosque.id) : Promise.resolve(null),
+          includeHiddenStatus ? fetchHiddenStudentIdsFirestore(mosque.id) : Promise.resolve(null),
         ]);
-        const localHiddenSet = includeHiddenStatus ? readLocalHiddenStudentIds(mosque.id) : null;
         for (const d of snap.docs) {
           const data = d.data();
-          const isHidden = resolveEffectiveStudentHidden(
-            data["hidden_from_public"],
-            d.id,
-            hiddenSet,
-            localHiddenSet,
-          );
+          const isHidden = isStudentHiddenBySources(d.id, hiddenSet, data["hidden_from_public"]);
           collected.push({
             id: d.id,
             full_name: String(data["full_name"] ?? ""),
@@ -2277,8 +2239,8 @@ async function findStudentAcrossMosquesByNormalizedName(
       if (!snap.empty && !found) {
         const first = snap.docs[0]!;
         const data = first.data();
-        const hiddenSet = await fetchServerHiddenStudentIds(mosque.id);
-        const isHidden = data["hidden_from_public"] === true || hiddenSet.has(first.id);
+        const hiddenSet = await fetchHiddenStudentIdsFirestore(mosque.id);
+        const isHidden = isStudentHiddenBySources(first.id, hiddenSet, data["hidden_from_public"]);
         found = {
           mosqueId: mosque.id,
           mosqueName: mosque.name,
@@ -2851,54 +2813,116 @@ export async function setStudentHiddenFromPublicFirestore(
   studentId: string,
   hidden: boolean,
   qc?: QueryClient,
-): Promise<{ persistedInFirestore: boolean }> {
+): Promise<HiddenVisibilityUpdateResult> {
   const caller = await resolveCallerProfile();
   if (caller.role !== "admin") {
     throw new ApiError("إخفاء وإظهار الطلاب للعامة متاح للمدير فقط", 403);
   }
-
-  // Persist locally first so an ephemeral server restart never wipes out hidden teachers on this device.
-  mergeLocalHiddenStudentId(mosqueId, studentId, hidden);
+  if (!caller.isPrimaryAdmin && caller.mosqueId !== mosqueId) {
+    return {
+      persistedInFirestore: false,
+      failureReason: "wrong_mosque",
+      errorCode: "permission-denied",
+      errorMessage: "لا تملك صلاحية تعديل طلاب مسجد آخر",
+    };
+  }
 
   let persistedInFirestore = false;
+  let storageMode: HiddenVisibilityUpdateResult["storageMode"];
+  let failureReason: HiddenVisibilityUpdateResult["failureReason"];
+  let errorCode: string | undefined;
+  let errorMessage: string | undefined;
+  let schemaIssues: string[] | undefined;
+
+  const hiddenRef = doc(db, "mosques", mosqueId, "hidden_students", studentId);
+  const studentRef = doc(db, "mosques", mosqueId, "students", studentId);
+
+  // Primary shared store: /mosques/{mosqueId}/hidden_students/{studentId}
   try {
-    await runWithRetry(() =>
-      updateDoc(doc(db, "mosques", mosqueId, "students", studentId), {
-        hidden_from_public: hidden,
+    if (hidden) {
+      await runWithRetry(() =>
+        setDoc(hiddenRef, {
+          mosqueId,
+          studentId,
+          updatedByUid: caller.uid,
+          updatedAt: serverTimestamp(),
+        }),
+      );
+    } else {
+      await runWithRetry(() => deleteDoc(hiddenRef));
+      // Best-effort cleanup of any legacy boolean flag on the student doc.
+      void updateDoc(studentRef, {
+        hidden_from_public: false,
         updatedAt: serverTimestamp(),
-      }),
-    );
+      }).catch(() => {});
+    }
     persistedInFirestore = true;
-    // Once Firestore confirms the field permanently, local backup is no longer required for this student.
-    mergeLocalHiddenStudentId(mosqueId, studentId, false);
-  } catch (err) {
-    if (!isPermissionDeniedError(err)) {
-      console.warn("Firestore hidden_from_public update failed:", err);
+    storageMode = "hidden_students";
+    clearLegacyLocalHiddenStudentIds(mosqueId);
+  } catch (primaryErr) {
+    const primaryCode = extractErrorCode(primaryErr).replace(/^firestore\//, "") || undefined;
+    const primaryMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr ?? "");
+    console.warn("Firestore hidden_students write failed, trying student field fallback:", {
+      path: hiddenRef.path,
+      errorCode: primaryCode,
+      errorMessage: primaryMsg,
+    });
+
+    if (isPermissionDeniedError(primaryErr)) {
+      // Fallback: try legacy hidden_from_public field on the student doc if those rules are live.
+      try {
+        await runWithRetry(() =>
+          updateDoc(studentRef, {
+            hidden_from_public: hidden,
+            updatedAt: serverTimestamp(),
+          }),
+        );
+        persistedInFirestore = true;
+        storageMode = "student_field";
+        clearLegacyLocalHiddenStudentIds(mosqueId);
+      } catch (fallbackErr) {
+        errorCode = extractErrorCode(fallbackErr).replace(/^firestore\//, "") || primaryCode;
+        errorMessage =
+          fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr ?? "");
+        if (isPermissionDeniedError(fallbackErr)) {
+          try {
+            const snap = await getDoc(studentRef);
+            if (!snap.exists()) {
+              failureReason = "other";
+              errorCode = "not-found";
+              errorMessage = "سجل الطالب غير موجود في قاعدة البيانات";
+            } else {
+              const issues = diagnoseStudentDocForRules(snap.data(), mosqueId);
+              if (issues.length > 0) {
+                failureReason = "doc_schema";
+                schemaIssues = issues;
+              } else {
+                failureReason = "rules_outdated";
+              }
+            }
+          } catch {
+            failureReason = "rules_outdated";
+          }
+        } else {
+          failureReason = "other";
+        }
+      }
+    } else {
+      errorCode = primaryCode;
+      errorMessage = primaryMsg;
+      failureReason = "other";
     }
   }
 
-  // Mirror to backend API best-effort (used by SQL DB deployments and as fallback when rules aren't deployed yet).
-  try {
-    const token = (await getQuickFirebaseIdToken()) ?? (await getFirebaseIdToken());
-    const mosqueName = await resolveMosqueNameById(mosqueId, qc);
-    const headers: Record<string, string> = {};
-    if (token) {
-      headers["Authorization"] = `Bearer ${token}`;
-    }
-    await apiJson("/api/students", {
-      method: "PATCH",
-      headers,
-      body: JSON.stringify({
-        id: studentId,
-        mosqueId,
-        ...(mosqueName ? { mosqueName } : {}),
-        hiddenFromPublic: hidden,
-      }),
-    });
-  } catch (err) {
-    if (!persistedInFirestore) {
-      console.warn("Server hidden_from_public mirror failed:", err);
-    }
+  // Only update caches and public leaderboard once Firestore confirms the shared change.
+  if (!persistedInFirestore) {
+    return {
+      persistedInFirestore: false,
+      ...(failureReason ? { failureReason } : {}),
+      ...(errorCode ? { errorCode } : {}),
+      ...(errorMessage ? { errorMessage } : {}),
+      ...(schemaIssues ? { schemaIssues } : {}),
+    };
   }
 
   updateCachedHiddenStudentId(mosqueId, studentId, hidden);
@@ -2916,7 +2940,10 @@ export async function setStudentHiddenFromPublicFirestore(
   }
 
   await syncPublicResultsForMosque(mosqueId);
-  return { persistedInFirestore };
+  return {
+    persistedInFirestore: true,
+    storageMode,
+  };
 }
 
 export async function deleteStudentFirestore(mosqueId: string, id: string): Promise<void> {
@@ -2974,6 +3001,7 @@ export async function deleteStudentFirestore(mosqueId: string, id: string): Prom
       await runWithRetry(() => batch.commit());
     }
     await runWithRetry(() => deleteDoc(doc(db, "mosques", mosqueId, "students", id)));
+    await deleteDoc(doc(db, "mosques", mosqueId, "hidden_students", id)).catch(() => {});
     updateCachedHiddenStudentId(mosqueId, id, false);
     await syncPublicResultsForMosque(mosqueId);
     await syncDeleteToDatabase("/api/students", {
@@ -3251,6 +3279,11 @@ export async function mergeStudentsFirestore(
     });
 
     const sourceIdSet = new Set(plan.sourceStudents.map((s) => s.id));
+    await Promise.all(
+      plan.sourceStudents.map((src) =>
+        deleteDoc(doc(db, "mosques", src.mosqueId, "hidden_students", src.id)).catch(() => {}),
+      ),
+    );
     for (const src of plan.sourceStudents) {
       updateCachedHiddenStudentId(src.mosqueId, src.id, false);
     }

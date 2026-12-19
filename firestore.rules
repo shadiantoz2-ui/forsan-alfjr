@@ -292,6 +292,15 @@ service cloud.firestore {
         && data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128;
     }
 
+    function isValidHiddenStudent(data, mosqueId, studentId) {
+      return data.keys().hasAll(['mosqueId', 'studentId', 'updatedByUid', 'updatedAt'])
+        && data.keys().hasOnly(['mosqueId', 'studentId', 'updatedByUid', 'updatedAt'])
+        && data.mosqueId is string && data.mosqueId == mosqueId && isValidId(data.mosqueId)
+        && data.studentId is string && data.studentId == studentId && isValidId(data.studentId)
+        && data.updatedByUid is string && data.updatedByUid == request.auth.uid && data.updatedByUid.size() >= 1 && data.updatedByUid.size() <= 128
+        && data.updatedAt is timestamp;
+    }
+
     function isValidAttendance(data, mosqueId) {
       return data.keys().hasAll([
           'mosqueId',
@@ -574,22 +583,43 @@ service cloud.firestore {
           );
         allow update: if isValidId(mosqueId)
           && isValidId(studentId)
-          && isValidStudent(incoming(), mosqueId)
-          && incoming().mosqueId == existing().mosqueId
-          && incoming().createdAt == existing().createdAt
-          && incoming().createdByUid == existing().createdByUid
-          && incoming().updatedAt == request.time
           && (
             (
               isMosqueAdmin(mosqueId)
-              && incoming().diff(existing()).affectedKeys().hasOnly(['full_name', 'normalized_name', 'hidden_from_public', 'updatedAt'])
+              && incoming().diff(existing()).affectedKeys().hasOnly(['hidden_from_public', 'updatedAt'])
+              && incoming().hidden_from_public is bool
+              && incoming().updatedAt == request.time
             )
             || (
-              isMosqueTeacher(mosqueId)
-              && isTeacherEntryOpen(mosqueId)
-              && incoming().diff(existing()).affectedKeys().hasOnly(['full_name', 'normalized_name', 'updatedAt'])
+              isValidStudent(incoming(), mosqueId)
+              && incoming().mosqueId == existing().mosqueId
+              && incoming().createdAt == existing().createdAt
+              && incoming().createdByUid == existing().createdByUid
+              && incoming().updatedAt == request.time
+              && (
+                (
+                  isMosqueAdmin(mosqueId)
+                  && incoming().diff(existing()).affectedKeys().hasOnly(['full_name', 'normalized_name', 'hidden_from_public', 'updatedAt'])
+                )
+                || (
+                  isMosqueTeacher(mosqueId)
+                  && isTeacherEntryOpen(mosqueId)
+                  && incoming().diff(existing()).affectedKeys().hasOnly(['full_name', 'normalized_name', 'updatedAt'])
+                )
+              )
             )
           );
+        allow delete: if isValidId(mosqueId) && isValidId(studentId) && isMosqueAdmin(mosqueId);
+      }
+
+      // Per-mosque hidden students (teachers) excluded from public leaderboards across all admins & devices
+      match /hidden_students/{studentId} {
+        allow get, list: if isValidId(mosqueId) && isAnyStaff();
+        allow create, update: if isValidId(mosqueId)
+          && isValidId(studentId)
+          && isMosqueAdmin(mosqueId)
+          && isValidHiddenStudent(incoming(), mosqueId, studentId)
+          && incoming().updatedAt == request.time;
         allow delete: if isValidId(mosqueId) && isValidId(studentId) && isMosqueAdmin(mosqueId);
       }
 

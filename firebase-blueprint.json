@@ -304,6 +304,39 @@
         "createdByUid"
       ]
     },
+    "HiddenStudent": {
+      "title": "HiddenStudent",
+      "description": "Marker document excluding a student (teacher) from public mosque leaderboards across all admin accounts and devices.",
+      "type": "object",
+      "properties": {
+        "mosqueId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent mosque ID"
+        },
+        "studentId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Hidden student document ID"
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "UID of the admin who hid this student"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the student was hidden"
+        }
+      },
+      "required": ["mosqueId", "studentId", "updatedByUid", "updatedAt"]
+    },
     "MosqueAttendance": {
       "title": "MosqueAttendance",
       "description": "Daily attendance record for a student inside a specific mosque, keyed deterministically by date and student ID.",
@@ -591,6 +624,10 @@
     "/mosques/{mosqueId}/students/{studentId}": {
       "schema": { "$ref": "#/entities/MosqueStudent" },
       "description": "Isolated student roster for a specific mosque"
+    },
+    "/mosques/{mosqueId}/hidden_students/{studentId}": {
+      "schema": { "$ref": "#/entities/HiddenStudent" },
+      "description": "Per-mosque hidden students (teachers) excluded from public leaderboards across all admins and devices"
     },
     "/mosques/{mosqueId}/attendance/{attendanceId}": {
       "schema": { "$ref": "#/entities/MosqueAttendance" },
